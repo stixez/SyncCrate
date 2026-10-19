@@ -22,6 +22,8 @@ pub const POLL: std::time::Duration = std::time::Duration::from_secs(2);
 pub const SYNC_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 /// A friend whose last report is older than this shows no speed.
 const STALE_MS: u64 = 5_000;
+/// The host handles one report per friend this often at most.
+pub const MIN_REPORT_MS: u64 = 200;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -89,6 +91,35 @@ struct Entry {
     speed: u64,
 }
 
+/// Host side: one friend's file being sent right now.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Sending {
+    pub file_bytes: u64,
+    pub speed: u64,
+    pub at_ms: u64,
+    /// Where the speed measurement started (bytes sent in total, time).
+    base: (u64, u64),
+    total: u64,
+}
+
+impl Sending {
+    /// `file_bytes` sent of the current file, `delta` new bytes since the
+    /// last note.
+    pub fn note(&mut self, file_bytes: u64, delta: u64, now_ms: u64) {
+        self.total = self.total.saturating_add(delta);
+        self.file_bytes = file_bytes;
+        let dt = now_ms.saturating_sub(self.base.1);
+        if self.base.1 == 0 {
+            self.base = (self.total, now_ms);
+        } else if dt >= 500 {
+            let now = self.total.saturating_sub(self.base.0).saturating_mul(1000) / dt;
+            self.speed = if self.speed == 0 { now } else { (self.speed + now) / 2 };
+            self.base = (self.total, now_ms);
+        }
+        self.at_ms = now_ms;
+    }
+}
+
 /// Host side: the latest report per friend.
 #[derive(Debug, Clone, Default)]
 pub struct HostRoom {
@@ -96,10 +127,17 @@ pub struct HostRoom {
 }
 
 impl HostRoom {
-    pub fn update(&mut self, peer: &str, progress: RoomProgress, now_ms: u64) {
+    /// True if the room changed. Reports closer together than
+    /// `MIN_REPORT_MS` are dropped (unless the phase changed): a friend
+    /// sending them in a loop must not keep the host busy.
+    pub fn update(&mut self, peer: &str, progress: RoomProgress, now_ms: u64) -> bool {
         let progress = progress.clamped();
         let fresh = !self.entries.contains_key(peer);
         let e = self.entries.entry(peer.to_string()).or_default();
+        if !fresh && now_ms.saturating_sub(e.at_ms) < MIN_REPORT_MS && progress.phase == e.progress.phase {
+            return false;
+        }
+        let before = (e.progress.clone(), e.speed);
         // A new sync starts from zero again: no speed from the old one's bytes.
         let restarted = progress.bytes_done < e.progress.bytes_done || progress.bytes_total != e.progress.bytes_total;
         if fresh || restarted || progress.phase != Phase::Syncing {
@@ -117,6 +155,11 @@ impl HostRoom {
         }
         e.progress = progress;
         e.at_ms = now_ms;
+        fresh || before != (e.progress.clone(), e.speed)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
     }
 
     /// Drop friends no longer connected: they leave by several paths
@@ -126,20 +169,27 @@ impl HostRoom {
     }
 
     /// Everyone connected (`peers`: id and name, in display order), with
-    /// their latest report.
-    pub fn snapshot(&self, peers: &[(String, String)], now_ms: u64) -> Vec<RoomMember> {
+    /// their latest report. `sending` is what the host itself is sending each
+    /// friend right now (bytes into the current file, speed, when): a friend
+    /// can only report between files, so during one big file this is what
+    /// keeps their line moving.
+    pub fn snapshot(&self, peers: &[(String, String)], sending: &HashMap<String, Sending>, now_ms: u64) -> Vec<RoomMember> {
         peers
             .iter()
             .take(MAX_PARTY_PEERS)
             .map(|(id, name)| {
                 let e = self.entries.get(id);
                 let fresh = e.is_some_and(|e| now_ms.saturating_sub(e.at_ms) <= STALE_MS);
-                RoomMember {
-                    id: id.clone(),
-                    name: name.clone(),
-                    progress: e.map(|e| e.progress.clone()),
-                    speed: if fresh { e.map_or(0, |e| e.speed) } else { 0 },
+                let live = sending.get(id).filter(|s| now_ms.saturating_sub(s.at_ms) <= STALE_MS);
+                let mut progress = e.map(|e| e.progress.clone());
+                let mut speed = if fresh { e.map_or(0, |e| e.speed) } else { 0 };
+                if let (Some(p), Some(s)) = (progress.as_mut(), live) {
+                    if p.phase == Phase::Syncing {
+                        p.bytes_done = p.bytes_done.saturating_add(s.file_bytes).min(p.bytes_total);
+                        speed = s.speed;
+                    }
                 }
+                RoomMember { id: id.clone(), name: name.clone(), progress, speed }
             })
             .collect()
     }
@@ -211,7 +261,7 @@ mod tests {
         let mut room = HostRoom::default();
         room.update("a", syncing(0, 10_000_000), 1_000);
         room.update("a", syncing(2_000_000, 10_000_000), 2_000);
-        let speed = |room: &HostRoom, now| room.snapshot(&[("a".into(), "Ann".into())], now)[0].speed;
+        let speed = |room: &HostRoom, now| room.snapshot(&[("a".into(), "Ann".into())], &HashMap::new(), now)[0].speed;
         assert_eq!(speed(&room, 2_000), 2_000_000);
         room.update("a", syncing(4_000_000, 10_000_000), 3_000);
         assert_eq!(speed(&room, 3_000), 2_000_000, "smoothed");
@@ -224,13 +274,33 @@ mod tests {
     }
 
     #[test]
-    fn reports_too_close_together_keep_counts_but_not_a_bogus_speed() {
+    fn reports_in_a_tight_loop_are_dropped_but_a_phase_change_never_is() {
         let mut room = HostRoom::default();
-        room.update("a", syncing(0, 1_000_000), 1_000);
-        room.update("a", syncing(500_000, 1_000_000), 1_010);
-        let m = &room.snapshot(&[("a".into(), "Ann".into())], 1_010)[0];
-        assert_eq!(m.progress.as_ref().unwrap().bytes_done, 500_000);
-        assert_eq!(m.speed, 0, "10 ms is too short to measure");
+        assert!(room.update("a", syncing(0, 1_000_000), 1_000));
+        assert!(!room.update("a", syncing(500_000, 1_000_000), 1_010), "10 ms later: dropped");
+        let m = &room.snapshot(&[("a".into(), "Ann".into())], &HashMap::new(), 1_010)[0];
+        assert_eq!((m.progress.as_ref().unwrap().bytes_done, m.speed), (0, 0));
+        let done = RoomProgress { phase: Phase::Done, ..syncing(1_000_000, 1_000_000) };
+        assert!(room.update("a", done.clone(), 1_020), "the end of a sync always lands");
+        assert!(!room.update("a", done, 2_000), "nothing changed: no event");
+    }
+
+    #[test]
+    fn the_hosts_own_sending_keeps_a_big_file_live() {
+        let mut room = HostRoom::default();
+        room.update("a", syncing(1_000, 10_000_000), 1_000);
+        let mut s = Sending::default();
+        s.note(0, 0, 1_000);
+        s.note(2_000_000, 2_000_000, 2_000);
+        let sending = HashMap::from([("a".to_string(), s)]);
+        let peers = [("a".to_string(), "Ann".to_string())];
+        let m = &room.snapshot(&peers, &sending, 2_000)[0];
+        assert_eq!(m.progress.as_ref().unwrap().bytes_done, 2_001_000, "report + bytes into the current file");
+        assert_eq!(m.speed, 2_000_000);
+        let later = &room.snapshot(&peers, &sending, 2_000 + STALE_MS + 1)[0];
+        assert_eq!((later.progress.as_ref().unwrap().bytes_done, later.speed), (1_000, 0), "nothing sent lately: the report alone");
+        room.update("a", RoomProgress { phase: Phase::Done, ..syncing(10_000_000, 10_000_000) }, 2_100);
+        assert_eq!(room.snapshot(&peers, &sending, 2_100)[0].progress.as_ref().unwrap().bytes_done, 10_000_000, "never past the total");
     }
 
     #[test]
@@ -240,7 +310,7 @@ mod tests {
         room.update("gone", syncing(1, 2), 1_000);
         room.retain(&["b"].into_iter().collect());
         let peers = vec![("a".to_string(), "Ann".to_string()), ("b".to_string(), "Bo".to_string())];
-        let snap = room.snapshot(&peers, 1_000);
+        let snap = room.snapshot(&peers, &HashMap::new(), 1_000);
         assert_eq!(snap.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["Ann", "Bo"]);
         assert!(snap[0].progress.is_none(), "no report yet (or an older version)");
         assert!(snap[1].progress.is_some());

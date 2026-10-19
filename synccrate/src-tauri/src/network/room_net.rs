@@ -8,6 +8,7 @@ use crate::network::protocol::{self, Message};
 use crate::network::stream::PeerStream;
 use crate::room::{self, RoomMember, RoomProgress, RoomView};
 use crate::state::AppState;
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -24,24 +25,58 @@ fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
+/// Host: what it is sending each friend right now (`room::Sending`), by
+/// peer id. Kept out of AppState: the serve loop notes it per chunk while
+/// holding the friend's stream, and AppState is never taken under a stream.
+static SENDING: std::sync::Mutex<Option<HashMap<String, room::Sending>>> = std::sync::Mutex::new(None);
+/// When the host last told its own panel about a friend's sending.
+static SENDING_EMITTED: std::sync::Mutex<Option<HashMap<String, u64>>> = std::sync::Mutex::new(None);
+
+/// From the host's serve loop: `file_bytes` of the current file are out,
+/// `delta` of them new. Once a second per friend, the host's panel hears.
+pub fn note_sending(app: &Events, peer_id: &str, file_bytes: u64, delta: u64) {
+    let now = now_ms();
+    SENDING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).entry(peer_id.to_string()).or_default().note(file_bytes, delta, now);
+    let mut emitted = SENDING_EMITTED.lock().unwrap_or_else(|e| e.into_inner());
+    let last = emitted.get_or_insert_with(HashMap::new).entry(peer_id.to_string()).or_insert(0);
+    if now.saturating_sub(*last) >= 1_000 {
+        *last = now;
+        let _ = app.emit("room-updated", serde_json::json!({}));
+    }
+}
+
+fn sending_for(connected: &std::collections::HashSet<&str>) -> HashMap<String, room::Sending> {
+    let mut map = SENDING.lock().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(HashMap::new);
+    map.retain(|id, _| connected.contains(id.as_str()));
+    SENDING_EMITTED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).retain(|id, _| connected.contains(id.as_str()));
+    map.clone()
+}
+
 /// The room as the host sees it: everyone connected, by name.
 pub fn host_view(st: &AppState) -> RoomView {
     let mut peers: Vec<(String, String)> = st.connections.iter().map(|(id, c)| (id.clone(), c.info.name.clone())).collect();
     peers.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then_with(|| a.0.cmp(&b.0)));
-    RoomView { available: true, party: room::party_mode(), you: String::new(), members: st.room.snapshot(&peers, now_ms()) }
+    let connected: std::collections::HashSet<&str> = st.connections.keys().map(String::as_str).collect();
+    let sending = sending_for(&connected);
+    RoomView { available: true, party: room::party_mode(), you: String::new(), members: st.room.snapshot(&peers, &sending, now_ms()) }
 }
 
-/// Host side of `RoomSync`.
+/// Host side of `RoomSync`. Its panel only hears when the room changed.
 pub async fn host_sync(state: &Arc<Mutex<AppState>>, app: &Events, peer_id: &str, progress: RoomProgress) -> Message {
     let mut st = state.lock().await;
     let st = &mut *st;
     let connected: std::collections::HashSet<&str> = st.connections.keys().map(String::as_str).collect();
+    let before = st.room.len();
     st.room.retain(&connected);
+    let mut changed = st.room.len() != before;
     if connected.contains(peer_id) {
-        st.room.update(peer_id, progress, now_ms());
+        changed |= st.room.update(peer_id, progress, now_ms());
     }
     let view = host_view(st);
-    let _ = app.emit("room-updated", serde_json::json!({}));
+    if changed {
+        let _ = app.emit("room-updated", serde_json::json!({}));
+    }
     Message::RoomStatus { party: view.party, you: peer_id.to_string(), members: view.members }
 }
 
@@ -101,24 +136,31 @@ pub async fn sync_poll(state: &Arc<Mutex<AppState>>, app: &Events, peer_id: &str
         let Some(c) = st.connections.get(peer_id) else { return };
         c.stream.clone()
     };
-    let Ok(mut s) = crate::network::transfer::lock_stream(&stream, state, peer_id, true).await else { return };
-    // Short: a sync waits on this.
+    // Read before taking the stream: AppState is never taken under it.
     let progress = state.lock().await.room_local.0.clone();
-    match round_trip(&mut s, progress, std::time::Duration::from_secs(5)).await {
+    let Ok(mut s) = crate::network::transfer::lock_stream(&stream, state, peer_id, true).await else { return };
+    // Short: a sync waits on this. The host answers at once, so a 1 s wait
+    // only runs out on a stalled link, and then Cancel and Leave aren't kept
+    // waiting either; a late answer is skipped by the next reader.
+    match round_trip(&mut s, progress, std::time::Duration::from_secs(1)).await {
         Ok((status, pending)) => {
             drop(s);
             if let Some(status) = status {
                 apply(state, app, status).await;
             }
-            if let Some(Message::GameInfoExchange { game_info }) = pending {
+            if let Some(Message::GameInfoExchange { game_info }) = pending.clone() {
                 let sanitized = crate::network::transfer::sanitize_game_info(game_info);
                 if let Some(conn) = state.lock().await.connections.get_mut(peer_id) {
                     conn.info.game_info = Some(sanitized);
                 }
                 let _ = app.emit("peer-game-info", serde_json::json!({"peer_id": peer_id}));
             }
-            // A Disconnect: the host closes the socket next, and the sync's
-            // next request fails with the usual "disconnected" handling.
+            // A Disconnect: the host closes the socket next. Remembered, so
+            // the message loop calls it a clean leave (a kicked friend must
+            // not auto-reconnect), and the sync's next request fails.
+            if matches!(pending, Some(Message::Disconnect)) {
+                crate::network::transfer::note_host_left(peer_id);
+            }
         }
         Err(e) => log::debug!("Room poll during sync: {e}"),
     }

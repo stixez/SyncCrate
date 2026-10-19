@@ -17,24 +17,38 @@ export function useRoom(): RoomView {
   const session = useAppStore((s) => s.session);
   const [room, setRoom] = useState<RoomView>(EMPTY);
   const last = useRef(0);
+  // A newer change must not throw away a fetch still on its way (with many
+  // friends, changes come faster than a busy backend answers): only an
+  // older answer than the newest applied one is dropped, and the session's.
+  const seq = useRef(0);
+  const applied = useRef(0);
+  const session_ = useRef(0);
   const inSession = session?.session_type === "Host" || session?.session_type === "Client";
   const peerCount = session?.peers.length ?? 0;
 
   useEffect(() => {
-    if (!inSession) {
-      setRoom(EMPTY);
-      return;
-    }
-    let cancelled = false;
+    session_.current += 1;
+    if (!inSession) setRoom(EMPTY);
+  }, [inSession]);
+
+  useEffect(() => {
+    if (!inSession) return;
     const wait = Math.max(0, last.current + 500 - Date.now());
     const t = setTimeout(() => {
       last.current = Date.now();
-      cmd.getRoom().then((r) => !cancelled && setRoom(r)).catch(() => {});
+      const mine = ++seq.current;
+      const sessionAtStart = session_.current;
+      cmd
+        .getRoom()
+        .then((r) => {
+          if (mine < applied.current || sessionAtStart !== session_.current) return;
+          applied.current = mine;
+          setRoom(r);
+        })
+        .catch(() => {});
     }, wait);
-    return () => {
-      cancelled = true;
-      clearTimeout(t);
-    };
+    // Only the pending timer: a fetch already sent still lands.
+    return () => clearTimeout(t);
   }, [version, inSession, peerCount]);
   return room;
 }

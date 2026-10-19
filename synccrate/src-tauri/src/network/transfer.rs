@@ -194,6 +194,19 @@ pub async fn run_listener(
 /// only counted peers that had finished the handshake, so thousands of
 /// half-open connections could each hold a buffer before the PIN check.
 static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Connections whose host said goodbye (`Disconnect`) to a request rather
+/// than to the message loop, by peer id. Not in AppState: they hold the
+/// stream when they read it.
+static HOST_LEFT: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
+
+pub(crate) fn note_host_left(peer_id: &str) {
+    HOST_LEFT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(peer_id.to_string());
+}
+
+fn take_host_left(peer_id: &str) -> bool {
+    HOST_LEFT.lock().unwrap_or_else(|e| e.into_inner()).as_mut().is_some_and(|s| s.remove(peer_id))
+}
+
 /// Why a full host turns a friend away.
 fn full_message(max: usize) -> String {
     format!("This host already has {max} friends connected. Try again when someone leaves.")
@@ -341,9 +354,12 @@ pub async fn serve_incoming(
             drop(app_state);
             log::warn!("Rejecting connection from {} — max peers ({}) reached", label, max);
             // Only closing it left the friend with "connection aborted".
-            // Bounded like the other refusals above.
+            // Read their Hello first: closing a TCP socket with unread data
+            // sends a reset, and Windows then drops our Error before the
+            // friend reads it. Bounded like the other refusals above.
             let mut stream = stream;
             let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                let _ = protocol::try_recv_message(&mut stream, std::time::Duration::from_secs(1)).await;
                 let _ = protocol::send_message(&mut stream, &Message::Error { message: full_message(max) }).await;
                 stream.close_gracefully().await;
             })
@@ -779,6 +795,8 @@ async fn handle_client(
                         let chunk_size = 65536;
                         let mut buf = vec![0u8; chunk_size];
                         let mut offset = 0u64;
+                        // Bytes sent since the room last heard (`room_net::note_sending`).
+                        let mut unnoted = 0u64;
 
                         // Reuse the hash computed during scanning when the file is
                         // unchanged (same size + mtime). Re-hashing the whole file on
@@ -903,12 +921,14 @@ async fn handle_client(
                             )
                             .await?;
                             offset += n as u64;
+                            unnoted += n as u64;
 
                             // Emit chunk progress to frontend
                             if last_progress.elapsed() < std::time::Duration::from_millis(100) {
                                 continue;
                             }
                             last_progress = tokio::time::Instant::now();
+                            crate::network::room_net::note_sending(&app, &peer_id, offset, std::mem::take(&mut unnoted));
                             let _ = app.emit(
                                 "peer-download-progress",
                                 serde_json::json!({
@@ -926,6 +946,8 @@ async fn handle_client(
                             continue;
                         }
                         peer_files_sent += 1;
+                        // Its bytes are in the friend's next report now.
+                        crate::network::room_net::note_sending(&app, &peer_id, 0, unnoted);
                         protocol::send_message(&mut *s, &Message::FileComplete { path }).await?;
 
                         // Emit completion for this file
@@ -1694,6 +1716,11 @@ async fn client_message_loop(
         }
     }
 
+    // A request (a sync's room poll, a manifest refresh) read the host's
+    // goodbye before this loop could: still a clean leave, so no reconnect.
+    if take_host_left(peer_id) {
+        clean_disconnect = true;
+    }
     let reason = if clean_disconnect {
         "Host disconnected".to_string()
     } else if disconnect_reason.is_empty() {
@@ -2125,7 +2152,10 @@ pub async fn refresh_remote_manifest(
                 Message::Error { message } => return Err(clean_peer_text(&message, 300)),
                 // The host closes the socket right after this; the message loop's
                 // next read fails and runs the normal disconnect cleanup.
-                Message::Disconnect => return Err("Host disconnected".to_string()),
+                Message::Disconnect => {
+                    note_host_left(peer_id);
+                    return Err("Host disconnected".to_string());
+                }
                 _ => {} // Pong etc.
             }
         }
@@ -2181,7 +2211,10 @@ pub async fn request_cc_index(state: &Arc<Mutex<AppState>>, peer_id: &str) -> Re
                 }
             }
             Message::Error { message } => return Err(clean_peer_text(&message, 300)),
-            Message::Disconnect => return Err("Host disconnected".to_string()),
+            Message::Disconnect => {
+                note_host_left(peer_id);
+                return Err("Host disconnected".to_string());
+            }
             _ => {}
         }
     }
@@ -2444,6 +2477,10 @@ pub async fn receive_file(
                 }
                 Message::FileHeader { size, hash, .. } => break (size, hash),
                 Message::Error { message } => return Err(clean_peer_text(&message, 300)),
+                Message::Disconnect => {
+                    note_host_left(peer_id);
+                    return Err("Host disconnected".to_string());
+                }
                 // Leftovers of a file an earlier request gave up on. Failing
                 // here left them in the stream, so every later file in the
                 // sync failed too ("Expected FileHeader").

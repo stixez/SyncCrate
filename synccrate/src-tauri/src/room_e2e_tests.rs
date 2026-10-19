@@ -56,6 +56,39 @@ async fn join(port: u16, label: &str, name: &str) -> (Arc<Mutex<AppState>>, Stri
     (state, peer_id, dir)
 }
 
+/// Puts a shared test setting back even when the test fails half-way, so
+/// one failure doesn't show up as others.
+struct Restore(Option<Box<dyn FnOnce()>>);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f();
+        }
+    }
+}
+
+fn poll_between_every_file() -> Restore {
+    crate::network::room_net::set_sync_poll_ms(0);
+    Restore(Some(Box::new(|| crate::network::room_net::set_sync_poll_ms(crate::room::SYNC_POLL.as_millis() as u64))))
+}
+
+fn party(on: bool) -> Restore {
+    let was = crate::room::party_mode();
+    crate::room::set_party_mode(on);
+    Restore(Some(Box::new(move || crate::room::set_party_mode(was))))
+}
+
+/// Records events, to see how a friend's app took a disconnect.
+#[derive(Default)]
+struct Recorder(std::sync::Mutex<Vec<(String, serde_json::Value)>>);
+
+impl crate::event_sink::EventSink for Recorder {
+    fn emit(&self, event: &str, payload: serde_json::Value) {
+        self.0.lock().unwrap().push((event.to_string(), payload));
+    }
+}
+
 /// What a leaving friend's app does to its own state; the message loop
 /// then stops and the connection closes.
 async fn leave(state: &Arc<Mutex<AppState>>) {
@@ -77,11 +110,9 @@ async fn everyone_sees_everyone_and_a_finished_sync_tcp() {
     until("Bo to see Ann and himself", room_has(&bo, |r| r.available && r.members.len() == 2 && r.members.iter().any(|m| m.id == r.you))).await;
 
     // Poll between every file: the room must never get in the sync's way.
-    crate::network::room_net::set_sync_poll_ms(0);
+    let _poll = poll_between_every_file();
     compute_plan(&ann).await.expect("plan");
-    let synced = run_sync_now(&ann).await;
-    crate::network::room_net::set_sync_poll_ms(crate::room::SYNC_POLL.as_millis() as u64);
-    synced.expect("sync with room polls in between");
+    run_sync_now(&ann).await.expect("sync with room polls in between");
     for (p, c) in &files {
         assert_eq!(&read_file(&ann_dir, p), c, "{p}");
     }
@@ -146,9 +177,7 @@ async fn party_mode_sets_the_friend_limit_tcp() {
     let _g = e2e_guard().await;
     let normal = 8;
     let (host, port, _) = host_with(&[("Mods/a.package", b"A")]).await;
-    let was = crate::room::party_mode();
-
-    crate::room::set_party_mode(false);
+    let mut limit = party(false);
     let mut friends = Vec::new();
     for i in 0..normal {
         friends.push(join(port, &format!("room-limit-{i}"), &format!("F{i}")).await);
@@ -160,9 +189,69 @@ async fn party_mode_sets_the_friend_limit_tcp() {
 
     crate::room::set_party_mode(true);
     let ninth = join(port, "room-limit-party", "Ninth").await;
-    crate::room::set_party_mode(was);
+    drop(std::mem::replace(&mut limit, Restore(None)));
 
     assert!(refused.contains("already has 8 friends"), "{refused}");
     assert!(ninth.0.lock().await.connections.contains_key(&ninth.1));
     until("the host to list nine", room_has(&host, |r| r.members.len() == 9)).await;
+}
+
+#[tokio::test]
+async fn a_friend_kicked_mid_sync_leaves_cleanly_and_does_not_reconnect_tcp() {
+    let _g = e2e_guard().await;
+    let _poll = poll_between_every_file();
+    let files: Vec<(String, Vec<u8>)> = (0..200).map(|i| (format!("Mods/k{i:03}.package"), vec![(i % 251) as u8; 20_000])).collect();
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(p, c)| (p.as_str(), c.as_slice())).collect();
+    let (host, port, _) = host_with(&refs).await;
+
+    let dir = temp_dir("room-kick");
+    let ann = make_state("sims4", &dir);
+    ann.lock().await.local_display_name = "Ann".into();
+    let peer = new_peer_id();
+    mark_pending_client(&ann, &peer).await;
+    let events = Arc::new(Recorder::default());
+    {
+        let (ann, peer, events) = (ann.clone(), peer.clone(), events.clone());
+        tokio::spawn(async move {
+            let _ = crate::network::transfer::connect_to_host(&["127.0.0.1".to_string()], port, None, &peer, ann, events, None).await;
+        });
+    }
+    until("Ann to connect", Box::new({
+        let (ann, peer) = (ann.clone(), peer.clone());
+        move || {
+            let (ann, peer) = (ann.clone(), peer.clone());
+            Box::pin(async move { ann.lock().await.connections.contains_key(&peer) })
+        }
+    }))
+    .await;
+    compute_plan(&ann).await.expect("plan");
+    let sync = spawn_sync(ann.clone());
+    let d = dir.clone();
+    until("the first files to arrive", Box::new(move || {
+        let d = d.clone();
+        Box::pin(async move { file_exists(&d, "Mods/k005.package") })
+    }))
+    .await;
+
+    // The host's Remove button (`disconnect_peer`).
+    let conn = {
+        let mut st = host.lock().await;
+        let id = st.connections.keys().next().cloned().unwrap();
+        st.connections.remove(&id).unwrap()
+    };
+    if let Ok(mut s) = tokio::time::timeout(Duration::from_secs(2), conn.stream.lock()).await {
+        let _ = protocol::send_message(&mut *s, &Message::Disconnect).await;
+        s.close_gracefully().await;
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(20), sync).await;
+
+    let ev = events.clone();
+    until("Ann's app to see the disconnect", Box::new(move || {
+        let ev = ev.clone();
+        Box::pin(async move { ev.0.lock().unwrap().iter().any(|(e, _)| e == "peer-disconnected") })
+    }))
+    .await;
+    let recorded = events.0.lock().unwrap().clone();
+    let (_, payload) = recorded.iter().find(|(e, _)| e == "peer-disconnected").unwrap();
+    assert_eq!(payload["clean"], true, "a kick is a clean leave (no auto-reconnect): {payload}");
 }
