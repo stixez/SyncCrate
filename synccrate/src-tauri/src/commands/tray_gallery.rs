@@ -134,15 +134,21 @@ pub async fn get_tray_thumbnail(state: tauri::State<'_, Arc<Mutex<AppState>>>, k
     // the whole Tray (and no Mods) copied under the AppState lock.
     let (base, paths) = {
         let s = state.lock().await;
-        if s.active_game != SIMS4 || key.len() != 16 {
+        let Ok(instance) = u64::from_str_radix(&key, 16) else { return Ok(None) };
+        if s.active_game != SIMS4 {
             return Ok(None);
         }
-        let marker = format!("!0x{key}.").to_ascii_lowercase();
+        // By parsed id, not by text: a name without the leading zeros (made
+        // by a tool, not the game) still groups into this item.
         let paths: Vec<String> = s
             .local_manifest
             .files
             .keys()
-            .filter(|p| p.starts_with(TRAY) && p.to_ascii_lowercase().contains(&marker))
+            .filter(|p| {
+                p.strip_prefix(TRAY)
+                    .and_then(|rest| sims_tray::parse_file_name(rest.rsplit('/').next().unwrap_or(rest)))
+                    .is_some_and(|f| f.instance == instance)
+            })
             .cloned()
             .collect();
         (s.active_game_path()?, paths)
@@ -225,6 +231,13 @@ pub(crate) fn match_item(key: String, data: &[Vec<u8>], local: &CcIndex, host: O
 /// `refresh` asks. A failure is cached too: the request holds the stream
 /// (chat, the next sync) for up to its timeout, so only "Check again" retries.
 async fn host_index(state: &Arc<Mutex<AppState>>, refresh: bool) -> (HostCc, Option<Arc<CcIndex>>) {
+    // One fetch at a time: a check that comes in meanwhile (a rescan) waits
+    // and takes its answer instead of sending the host another request.
+    static FETCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    static FETCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seen = FETCHED.load(std::sync::atomic::Ordering::SeqCst);
+    let _fetch = FETCH.lock().await;
+    let refresh = refresh && FETCHED.load(std::sync::atomic::Ordering::SeqCst) == seen;
     let peer_id = {
         let s = state.lock().await;
         if s.session_type != SessionType::Client || s.active_game != SIMS4 {
@@ -244,16 +257,24 @@ async fn host_index(state: &Arc<Mutex<AppState>>, refresh: bool) -> (HostCc, Opt
         }
         peer_id
     };
-    match crate::network::transfer::request_cc_index(state, &peer_id).await {
-        Ok(files) => {
-            let index = Arc::new(tokio::task::spawn_blocking(move || CcIndex::decode(files)).await.unwrap_or_default());
-            let mut s = state.lock().await;
+    let result = match crate::network::transfer::request_cc_index(state, &peer_id).await {
+        Ok(files) => Ok(Arc::new(tokio::task::spawn_blocking(move || CcIndex::decode(files)).await.unwrap_or_default())),
+        Err(message) => Err(message),
+    };
+    let mut s = state.lock().await;
+    // Left (maybe joined someone else) while it ran: this answer is about
+    // another session, and the new one starts with an empty cache.
+    if s.session_type != SessionType::Client || !s.connections.contains_key(&peer_id) {
+        return (HostCc::None, None);
+    }
+    FETCHED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    match result {
+        Ok(index) => {
             s.host_cc_index = Some(index.clone());
             s.host_cc_error = None;
             (HostCc::Checked { files: index.files.len() }, Some(index))
         }
         Err(message) => {
-            let mut s = state.lock().await;
             s.host_cc_index = None;
             s.host_cc_error = Some(message.clone());
             (HostCc::Failed { message }, None)

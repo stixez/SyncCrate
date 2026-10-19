@@ -228,50 +228,62 @@ pub struct CcIndexFile {
     pub ids: String,
 }
 
-/// Which packages hold which CC ids.
+/// Which packages hold which CC ids: (id, file) pairs sorted by id, 12 bytes
+/// each. A map with a list per id cost ~5x that, which mattered for a reply
+/// a hostile host can fill to the message limit.
 #[derive(Debug, Clone, Default)]
 pub struct CcIndex {
     pub files: Vec<String>,
-    by_id: std::collections::HashMap<u64, Vec<u32>>,
+    entries: Vec<(u64, u32)>,
 }
 
 impl CcIndex {
+    /// Stops taking files once `MAX_INDEX_IDS` is reached; with a lazy
+    /// iterator (`decode`) the rest is never even decoded.
     pub fn from_files(files: impl IntoIterator<Item = (String, Vec<u64>)>) -> Self {
+        Self::from_files_capped(files, MAX_INDEX_IDS)
+    }
+
+    fn from_files_capped(files: impl IntoIterator<Item = (String, Vec<u64>)>, cap: usize) -> Self {
         let mut index = Self::default();
-        let mut total = 0usize;
         for (path, ids) in files {
             let mut ids: Vec<u64> = ids.into_iter().filter(|&id| id >= MIN_CC_ID).collect();
             ids.sort_unstable();
             ids.dedup();
-            total += ids.len();
-            if ids.is_empty() || total > MAX_INDEX_IDS {
+            if index.entries.len() + ids.len() > cap {
+                break;
+            }
+            if ids.is_empty() {
                 continue;
             }
             let n = index.files.len() as u32;
             index.files.push(path);
-            for id in ids {
-                index.by_id.entry(id).or_default().push(n);
-            }
+            index.entries.extend(ids.into_iter().map(|id| (id, n)));
         }
+        index.entries.sort_unstable();
         index
     }
 
+    fn range(&self, id: u64) -> &[(u64, u32)] {
+        let start = self.entries.partition_point(|e| e.0 < id);
+        let end = start + self.entries[start..].partition_point(|e| e.0 == id);
+        &self.entries[start..end]
+    }
+
     pub fn contains(&self, id: u64) -> bool {
-        self.by_id.contains_key(&id)
+        !self.range(id).is_empty()
     }
 
     /// The packages holding `id`.
     pub fn files_with(&self, id: u64) -> impl Iterator<Item = &str> {
-        self.by_id.get(&id).into_iter().flatten().filter_map(|&i| self.files.get(i as usize).map(String::as_str))
+        self.range(id).iter().filter_map(|&(_, i)| self.files.get(i as usize).map(String::as_str))
     }
 
     pub fn encode(&self) -> Vec<CcIndexFile> {
         use base64::Engine as _;
         let mut ids: Vec<Vec<u8>> = vec![Vec::new(); self.files.len()];
-        for (id, at) in &self.by_id {
-            for &i in at {
-                ids[i as usize].extend(id.to_le_bytes());
-            }
+        for &(id, i) in &self.entries {
+            ids[i as usize].extend(id.to_le_bytes());
         }
         self.files
             .iter()
@@ -421,5 +433,15 @@ pub(crate) mod tests {
         assert_eq!(back.files_with(b).collect::<Vec<_>>(), ["Mods/a.package", "Mods/b.package"]);
         assert_eq!(back.files_with(a).collect::<Vec<_>>(), ["Mods/a.package"]);
         assert_eq!(back.files.len(), 2);
+
+        let mut decoded = 0;
+        let capped = CcIndex::from_files_capped(
+            (0..10u64).map(|i| {
+                decoded += 1;
+                (format!("Mods/{i}.package"), vec![a + i, b + i])
+            }),
+            5,
+        );
+        assert_eq!((capped.files.len(), decoded), (2, 3), "stops at the cap without reading the rest");
     }
 }

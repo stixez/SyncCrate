@@ -2087,6 +2087,10 @@ pub async fn refresh_remote_manifest(
     Ok(manifest)
 }
 
+/// The host reads every package index before answering; a cold 20k-file
+/// Mods folder on a slow disk takes minutes.
+const CC_INDEX_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// The host's CC index (feature `tray_cc`), for the Tray gallery. The host
 /// reads its packages' indexes first, which can take a while on a big Mods
 /// folder it hasn't read yet.
@@ -2097,13 +2101,20 @@ pub async fn request_cc_index(state: &Arc<Mutex<AppState>>, peer_id: &str) -> Re
     };
     let mut s = lock_stream(&stream, state, peer_id, false).await?;
     protocol::send_message(&mut *s, &Message::CcIndexRequest).await?;
+    let started = std::time::Instant::now();
     loop {
-        let msg = match protocol::try_recv_message(&mut *s, std::time::Duration::from_secs(300)).await? {
-            Some(m) => m,
-            None => {
+        // In short slices like `request_file`: the stream stays locked, so
+        // Leave must be noticed here. A reply arriving after we gave up is
+        // skipped by the next reader (`request_file`, the message loop).
+        let Some(msg) = protocol::try_recv_message(&mut *s, std::time::Duration::from_secs(1)).await? else {
+            if !state.lock().await.connections.contains_key(peer_id) {
+                return Err("Disconnected from the host".to_string());
+            }
+            if started.elapsed() >= CC_INDEX_WAIT {
                 s.mark_abandoned();
                 return Err("Timed out waiting for the host's CC list".to_string());
             }
+            continue;
         };
         match msg {
             Message::CcIndexResponse { files } => return Ok(files),
@@ -2382,6 +2393,10 @@ pub async fn receive_file(
                 // here left them in the stream, so every later file in the
                 // sync failed too ("Expected FileHeader").
                 Message::FileChunk { .. } | Message::FileComplete { .. } if leftovers < MAX_LEFTOVER_MESSAGES => {
+                    leftovers += 1;
+                }
+                // The Tray gallery's CC list, answered after it gave up.
+                Message::CcIndexResponse { .. } if leftovers < MAX_LEFTOVER_MESSAGES => {
                     leftovers += 1;
                 }
                 _ => return Err("Expected FileHeader".to_string()),
