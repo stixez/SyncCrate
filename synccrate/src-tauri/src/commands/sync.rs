@@ -815,7 +815,32 @@ async fn run_sync(
     // Party mode: downloads already running ahead of the loop, by action
     // index (`seed::AHEAD`), with their destination's match key. The loop
     // still takes every result in plan order and books it as before.
-    let mut ahead: HashMap<usize, (String, tokio::task::JoinHandle<Result<bool, String>>)> = HashMap::new();
+    let mut ahead: HashMap<usize, (String, u64, tokio::task::JoinHandle<Result<bool, String>>)> = HashMap::new();
+    // Party mode: each download's destination (match key) and whether it may
+    // be written at all, worked out once, and the downloads per destination.
+    // A file is never started ahead of an earlier one to the same place
+    // (names differing only in case are one file on Windows): the result is
+    // then the same as a plain sync's.
+    let dests: Vec<Option<(String, bool)>> = if seeds.is_some() {
+        actions
+            .iter()
+            .map(|a| match a {
+                SyncAction::ReceiveFromRemote(f) => {
+                    let (remote, local, _) = receive_target(plan, f);
+                    Some((diff::match_key(&local), diff::path_accepted_by(&content_types, &local) && diff::path_accepted_by(&content_types, &remote)))
+                }
+                _ => None,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut by_dest: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, d) in dests.iter().enumerate() {
+        if let Some((k, _)) = d {
+            by_dest.entry(k.as_str()).or_default().push(i);
+        }
+    }
 
     for (index, action) in actions.iter().enumerate() {
         if !cancelled && CANCEL_SYNC.swap(false, std::sync::atomic::Ordering::SeqCst) {
@@ -838,7 +863,10 @@ async fn run_sync(
                 continue;
             }
         }
-        crate::network::room_net::set_local(&mut *state.lock().await, room_progress(crate::room::Phase::Syncing, files_done, bytes_done));
+        // Downloads ahead count as soon as they're done, not at their turn
+        // (the bar lagged, then jumped).
+        let (ahead_files, ahead_bytes) = ahead.values().filter(|(_, _, t)| t.is_finished()).fold((0u64, 0u64), |(n, b), (_, s, _)| (n + 1, b + s));
+        crate::network::room_net::set_local(&mut *state.lock().await, room_progress(crate::room::Phase::Syncing, files_done + ahead_files, bytes_done + ahead_bytes));
         crate::network::room_net::sync_poll(state, app, peer_id, &mut last_room_poll).await;
         let action_path = match action {
             SyncAction::SendToRemote(f) => Some(&f.relative_path),
@@ -892,20 +920,20 @@ async fn run_sync(
                 if let (Some(session), false) = (&seeds, cancelled) {
                     let slots = crate::seed::AHEAD.saturating_sub(ahead.len());
                     if slots > 0 {
-                        let in_flight: HashSet<String> = ahead.values().map(|(k, _)| k.clone()).collect();
-                        // Lazy, and the cheap check first: paths and folder
-                        // checks only for files a free friend has.
+                        let in_flight: HashSet<String> = ahead.values().map(|(k, _, _)| k.clone()).collect();
                         let upcoming = actions
                             .iter()
                             .enumerate()
                             .skip(index + 1)
                             .take(crate::seed::AHEAD_SCAN)
-                            .filter_map(|(j, a)| match a {
-                                SyncAction::ReceiveFromRemote(f) if !ahead.contains_key(&j) && !f.hash.is_empty() && !excluded.contains(f.relative_path.as_str()) && session.can_pick(&f.hash) => {
-                                    let (remote, local, _) = receive_target(plan, f);
-                                    // The same check the loop makes at its turn: nothing
-                                    // outside the content folders is ever started.
-                                    (diff::path_accepted_by(&content_types, &local) && diff::path_accepted_by(&content_types, &remote)).then(|| (j, diff::match_key(&local)))
+                            .filter_map(|(j, a)| match (a, &dests[j]) {
+                                // `accepted`: the same check the loop makes at its turn,
+                                // so nothing outside the content folders is ever started.
+                                (SyncAction::ReceiveFromRemote(f), Some((key, true))) if !ahead.contains_key(&j) && !f.hash.is_empty() && !excluded.contains(f.relative_path.as_str()) => {
+                                    // An earlier download to the same place, not started
+                                    // yet, goes first.
+                                    let earlier = by_dest.get(key.as_str()).is_some_and(|at| at.iter().any(|&k| k > index && k < j && !ahead.contains_key(&k)));
+                                    (!earlier && session.can_pick(&f.hash)).then(|| (j, key.clone()))
                                 }
                                 _ => None,
                             });
@@ -916,6 +944,7 @@ async fn run_sync(
                             let Some(hold) = session.hold(&f.hash) else { continue };
                             let (remote, local, policy) = receive_target(plan, f);
                             let key = diff::match_key(&local);
+                            let f_size = f.size;
                             let (st, pid, base, f) = (state.clone(), peer_id.to_string(), base_path.to_string(), f.clone());
                             let task = tokio::spawn(async move {
                                 // Released when the task ends, a panic included.
@@ -936,19 +965,19 @@ async fn run_sync(
                                 )
                                 .await
                             });
-                            ahead.insert(j, (key, task));
+                            ahead.insert(j, (key, f_size, task));
                         }
                     }
                 }
                 let result = match ahead.remove(&index) {
-                    Some((_, task)) => task.await.unwrap_or_else(|e| Err(format!("Download stopped: {e}"))),
+                    Some((_, _, task)) => task.await.unwrap_or_else(|e| Err(format!("Download stopped: {e}"))),
                     None => {
                         // A file ahead may write the same destination (a name
                         // differing only in case, which no friend had for this
                         // one, so the lookahead never compared them): let it
                         // finish first, as the plain order would.
                         let key = diff::match_key(&local_path);
-                        while ahead.values().any(|(k, t)| *k == key && !t.is_finished()) {
+                        while ahead.values().any(|(k, _, t)| *k == key && !t.is_finished()) {
                             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                         }
                         transfer::receive_file(
@@ -1174,7 +1203,7 @@ async fn run_sync(
     // rather than let it run on after the sync.
     if !ahead.is_empty() {
         log::warn!("Party mode: {} download(s) ahead were never booked", ahead.len());
-        for (_, (_, task)) in ahead.drain() {
+        for (_, (_, _, task)) in ahead.drain() {
             let _ = task.await;
         }
     }

@@ -286,6 +286,9 @@ enum Misbehave {
     Stall,
     /// Sends half the file, then closes the stream.
     DropMidFile,
+    /// Answers "which files do you have" with a valid but padded 1 MB reply,
+    /// 64 KB every 3 s: every byte is on time, the whole is not.
+    TrickleHave,
 }
 
 /// A friend in the room that claims to have everything and then misbehaves;
@@ -315,14 +318,28 @@ async fn bad_friend(port: u16, label: &str, how: Misbehave, asked: Arc<std::sync
                         match msg {
                             Message::SeedHaveRequest { prefixes, .. } => {
                                 let n = crate::seed::decode_prefixes(&prefixes).unwrap().len();
-                                let _ = protocol::send_message(&mut s, &Message::SeedHave { bits: crate::seed::encode_bits(&vec![true; n]) }).await;
+                                let reply = Message::SeedHave { bits: crate::seed::encode_bits(&vec![true; n]) };
+                                if matches!(how, Misbehave::TrickleHave) {
+                                    let mut json = serde_json::to_vec(&reply).unwrap();
+                                    json.extend(std::iter::repeat_n(b' ', 1024 * 1024));
+                                    let mut frame = (json.len() as u32).to_be_bytes().to_vec();
+                                    frame.extend(json);
+                                    for piece in frame.chunks(64 * 1024) {
+                                        if s.write_all(piece).await.is_err() || s.flush().await.is_err() {
+                                            return;
+                                        }
+                                        tokio::time::sleep(Duration::from_secs(3)).await;
+                                    }
+                                } else {
+                                    let _ = protocol::send_message(&mut s, &reply).await;
+                                }
                                 tokio::time::sleep(Duration::from_secs(1)).await;
                             }
                             Message::SeedFileRequest { hash, size, .. } => {
                                 asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                                 let _ = protocol::send_message(&mut s, &Message::FileHeader { path: hash.clone(), size, hash }).await;
                                 match how {
-                                    Misbehave::Stall => tokio::time::sleep(Duration::from_secs(120)).await,
+                                    Misbehave::Stall | Misbehave::TrickleHave => tokio::time::sleep(Duration::from_secs(120)).await,
                                     Misbehave::DropMidFile => {
                                         let half = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, vec![1u8; (size / 2) as usize]);
                                         let _ = protocol::send_message(&mut s, &Message::FileChunk { data: half, offset: 0, compressed: false }).await;
@@ -602,9 +619,30 @@ async fn friends_keep_passing_files_on_after_someone_leaves_mid_sync() {
         }),
     )
     .await;
+    // Downloads already under way when the secret changed still finish;
+    // only what starts after them proves the new one is used.
+    tokio::time::sleep(Duration::from_secs(2)).await;
     let at_rotation = bo.state.lock().await.room_local.0.from_friends;
     let _ = tokio::time::timeout(Duration::from_secs(120), running).await.expect("sync finished");
     assert_files(&bo, &set);
     let after = bo.state.lock().await.room_local.0.from_friends;
     assert!(after > at_rotation, "Ann still served Bo after the secret changed ({at_rotation} -> {after})");
+}
+
+#[tokio::test]
+async fn a_friend_trickling_its_answer_cannot_hold_up_a_sync() {
+    let _g = e2e_guard().await;
+    let set = files(3, 20_000);
+    let (_host, port) = host_with(&set).await;
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mal = bad_friend(port, "seed-trickle-mal", Misbehave::TrickleHave, asked).await;
+    let bo = friend(port, "seed-trickle-bo", "Bo").await;
+    seeds_known(&[&mal, &bo], 2).await;
+    let started = std::time::Instant::now();
+    sync(&bo).await;
+    assert_files(&bo, &set);
+    // The padded answer takes ~50 s to arrive; a whole-answer deadline cuts
+    // it off at 15 s and the files come from the host.
+    assert!(started.elapsed() < Duration::from_secs(30), "{:?}", started.elapsed());
+    assert_eq!(from_friends(&bo).await, 0);
 }
