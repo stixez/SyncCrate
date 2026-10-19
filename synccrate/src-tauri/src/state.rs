@@ -448,7 +448,7 @@ pub struct AppState {
     pub seed_uploads: Arc<tokio::sync::Semaphore>,
     /// Party mode: what we can serve friends, and the file lists it was
     /// built from (`seed_net::servable`).
-    pub seed_cache: Option<((u64, u64, usize, usize, u64), Arc<HashMap<String, (u64, String)>>)>,
+    pub seed_cache: Option<((u64, u64, usize, usize, u64), Arc<crate::network::seed_net::Servable>)>,
     /// Bumped whenever `seedable` or a file list changes (`seed_net::servable`).
     pub seed_gen: u64,
     /// Party mode: the most friend downloads the last sync ran at once.
@@ -457,6 +457,8 @@ pub struct AppState {
     pub seed_last_busy: usize,
     /// Host: the room's secret for Party mode (`RoomStatus::token`).
     pub room_token: String,
+    /// `seed_addrs` come from this PC's interfaces (kept current), not a test.
+    pub seed_addrs_auto: bool,
     /// Client: our own progress for the room, and a change counter
     /// (`network::room_net::set_local`).
     pub room_local: (crate::room::RoomProgress, u64),
@@ -601,7 +603,8 @@ impl Default for AppState {
             seed_gen: 0,
             seed_last_parallel: 0,
             seed_last_busy: 0,
-            room_token: hex::encode(rand::random::<[u8; 16]>()),
+            room_token: crate::room::new_token(),
+            seed_addrs_auto: false,
             tray_cc_available: false,
             host_cc_index: None,
             host_cc_error: None,

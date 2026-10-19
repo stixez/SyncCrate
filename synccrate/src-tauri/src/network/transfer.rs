@@ -359,7 +359,8 @@ pub async fn serve_incoming(
             // friend reads it. Bounded like the other refusals above.
             let mut stream = stream;
             let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                let _ = protocol::try_recv_message(&mut stream, std::time::Duration::from_secs(1)).await;
+                // With the Hello's size cap: this is before any PIN check.
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(1), protocol::recv_hello(&mut stream)).await;
                 let _ = protocol::send_message(&mut stream, &Message::Error { message: full_message(max) }).await;
                 stream.close_gracefully().await;
             })
@@ -1001,9 +1002,9 @@ async fn handle_client(
                 protocol::send_message(&mut *s, &reply).await?;
             }
             Message::CcIndexRequest => {
-                let files = crate::commands::tray_gallery::host_cc_index(&state).await;
+                let (files, pending) = crate::commands::tray_gallery::host_cc_index(&state).await;
                 let mut s = stream.lock().await;
-                protocol::send_message(&mut *s, &Message::CcIndexResponse { files }).await?;
+                protocol::send_message(&mut *s, &Message::CcIndexResponse { files, pending }).await?;
             }
             Message::OfferSync { files } => {
                 let reply = host_offer_sync(&state, &app, &peer_id, &peer_name, files).await;
@@ -1474,6 +1475,7 @@ pub(crate) async fn run_client_session(
         app_state.room_local = Default::default();
         app_state.seedable.clear();
         app_state.seed_cache = None;
+        take_host_left(peer_id);
         app_state.seed_gen += 1;
         app_state.host_cc_index = None;
         app_state.host_cc_error = None;
@@ -1527,6 +1529,8 @@ async fn client_message_loop(
             if app_state.session_type != crate::state::SessionType::Client
                 || !app_state.connections.contains_key(peer_id)
             {
+                // A goodbye a request noted must not outlive this session.
+                take_host_left(peer_id);
                 return; // Already cleaned up externally (e.g. user called disconnect)
             }
         }
@@ -2188,25 +2192,52 @@ pub async fn request_cc_index(state: &Arc<Mutex<AppState>>, peer_id: &str) -> Re
         let app_state = state.lock().await;
         app_state.connections.get(peer_id).map(|c| c.stream.clone()).ok_or_else(|| format!("No connection for peer '{}'", peer_id))?
     };
-    let mut s = lock_stream(&stream, state, peer_id, false).await?;
+    let started = std::time::Instant::now();
+    loop {
+        // The host answers at once: its list, or "not ready" while it reads
+        // its packages in the background. We ask again a little later, and
+        // never hold the stream (chat, syncs) while it works.
+        match cc_index_round_trip(state, &stream, peer_id).await? {
+            Some(files) => return Ok(files),
+            None if started.elapsed() >= CC_INDEX_WAIT => return Err("Timed out waiting for the host's CC list".to_string()),
+            None => {
+                tokio::time::sleep(std::time::Duration::from_millis(CC_RETRY_MS.load(std::sync::atomic::Ordering::Relaxed))).await;
+                if !state.lock().await.connections.contains_key(peer_id) {
+                    return Err("Disconnected from the host".to_string());
+                }
+            }
+        }
+    }
+}
+
+/// How long a client waits before asking a busy host again.
+static CC_RETRY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(3_000);
+
+#[cfg(test)]
+pub fn set_cc_retry_ms(ms: u64) {
+    CC_RETRY_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// One `CcIndexRequest`; None: the host is still building its list.
+async fn cc_index_round_trip(state: &Arc<Mutex<AppState>>, stream: &Mutex<PeerStream>, peer_id: &str) -> Result<Option<Vec<crate::sims_tray::CcIndexFile>>, String> {
+    let mut s = lock_stream(stream, state, peer_id, false).await?;
     protocol::send_message(&mut *s, &Message::CcIndexRequest).await?;
     let started = std::time::Instant::now();
     loop {
-        // In short slices like `request_file`: the stream stays locked, so
-        // Leave must be noticed here. A reply arriving after we gave up is
-        // skipped by the next reader (`request_file`, the message loop).
         let Some(msg) = protocol::try_recv_message(&mut *s, std::time::Duration::from_secs(1)).await? else {
             if !state.lock().await.connections.contains_key(peer_id) {
                 return Err("Disconnected from the host".to_string());
             }
-            if started.elapsed() >= CC_INDEX_WAIT {
+            // The host answers within seconds; a late reply is skipped by
+            // the next reader (`request_file`, the message loop).
+            if started.elapsed() >= std::time::Duration::from_secs(20) {
                 s.mark_abandoned();
-                return Err("Timed out waiting for the host's CC list".to_string());
+                return Err("The host stopped answering".to_string());
             }
             continue;
         };
         match msg {
-            Message::CcIndexResponse { files } => return Ok(files),
+            Message::CcIndexResponse { files, pending } => return Ok((!pending).then_some(files)),
             Message::GameInfoExchange { game_info } => {
                 let sanitized = sanitize_game_info(game_info);
                 let mut app_state = state.lock().await;
@@ -2452,9 +2483,10 @@ pub async fn receive_file(
             }
         }
     }
-    // Cancel ends this file: falling back to the host would download the
-    // whole of it anyway (it answers at once, so its wait never sees Cancel).
-    if crate::commands::sync::cancel_requested() {
+    // Cancel ends this file (Party mode only): falling back to the host
+    // would download the whole of it anyway (it answers at once, so its wait
+    // never sees Cancel). A plain download still finishes its file.
+    if req.seed.is_some() && crate::commands::sync::cancel_requested() {
         let _ = tokio::fs::remove_file(&tmp_path).await;
         return Err("Sync cancelled".to_string());
     }
@@ -2499,8 +2531,9 @@ async fn fetch_from_host(state: &Arc<Mutex<AppState>>, connection: &Arc<Mutex<Pe
     let mut s = lock_stream(&connection, state, peer_id, true).await?;
     // Checked again once we have it: a download that waited here behind
     // another (Party mode runs some ahead) must not start after Cancel. The
-    // wait only looks at Cancel when a 1 s slice runs out.
-    if crate::commands::sync::cancel_requested() {
+    // wait only looks at Cancel when a 1 s slice runs out. A plain download
+    // still finishes the file it was on.
+    if req.seed.is_some() && crate::commands::sync::cancel_requested() {
         return Err("Sync cancelled".to_string());
     }
 

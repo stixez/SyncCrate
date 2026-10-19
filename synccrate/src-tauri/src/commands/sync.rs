@@ -30,8 +30,10 @@ pub(crate) fn cancel_requested() -> bool {
 }
 
 /// Ask the running sync to stop after the current file. Never interrupts a
-/// file mid-transfer (the peer stream must stay in sync); the resume
-/// checkpoint is kept so the next sync continues where this one stopped.
+/// file the host is sending (the peer stream must stay in sync); downloads
+/// from friends in Party mode stop at once (their own streams), and files
+/// not started yet are skipped. The resume checkpoint is kept so the next
+/// sync continues where this one stopped.
 #[tauri::command]
 pub async fn cancel_sync(state: tauri::State<'_, Arc<Mutex<AppState>>>) -> Result<bool, String> {
     cancel_sync_inner(state.inner()).await
@@ -540,13 +542,16 @@ pub(crate) async fn execute_sync_inner(
     }
 
     let result = run_sync(state, &events, &plan, &base_path, &resolved_id, presync_backup_id, history_capture, history_not_kept).await;
-    if result.is_err() {
-        // It stopped before reporting how it ended: the room must not show
-        // this friend "syncing" for the rest of the session.
+    {
+        // Stopped before reporting how it ended (`run_sync` reports Done,
+        // Failed or Idle for a cancel itself): the room must not show this
+        // friend "syncing" for the rest of the session.
         let mut st = state.lock().await;
-        let mut p = st.room_local.0.clone();
-        p.phase = crate::room::Phase::Failed;
-        crate::network::room_net::set_local(&mut st, p);
+        if result.is_err() && st.room_local.0.phase == crate::room::Phase::Syncing {
+            let mut p = st.room_local.0.clone();
+            p.phase = crate::room::Phase::Failed;
+            crate::network::room_net::set_local(&mut st, p);
+        }
     }
 
     {
@@ -904,8 +909,8 @@ async fn run_sync(
                                 }
                                 _ => None,
                             });
-                        let has_friend = |j: usize| matches!(&actions[j], SyncAction::ReceiveFromRemote(f) if session.can_pick(&f.hash));
-                        let chosen = crate::seed::pick_ahead(upcoming, has_friend, &in_flight, &diff::match_key(&local_path), slots);
+                        // `upcoming` holds only files a free friend has.
+                        let chosen = crate::seed::pick_ahead(upcoming, |_| true, &in_flight, &diff::match_key(&local_path), slots);
                         for j in chosen {
                             let SyncAction::ReceiveFromRemote(f) = &actions[j] else { continue };
                             let Some(hold) = session.hold(&f.hash) else { continue };
@@ -938,6 +943,14 @@ async fn run_sync(
                 let result = match ahead.remove(&index) {
                     Some((_, task)) => task.await.unwrap_or_else(|e| Err(format!("Download stopped: {e}"))),
                     None => {
+                        // A file ahead may write the same destination (a name
+                        // differing only in case, which no friend had for this
+                        // one, so the lookahead never compared them): let it
+                        // finish first, as the plain order would.
+                        let key = diff::match_key(&local_path);
+                        while ahead.values().any(|(k, t)| *k == key && !t.is_finished()) {
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        }
                         transfer::receive_file(
                             &state_arc,
                             peer_id,
@@ -959,9 +972,7 @@ async fn run_sync(
                 // Friends in a Party-mode room can get it from us now, before
                 // a rescan has its hash.
                 if seeds.is_some() && result.is_ok() && !file_info.hash.is_empty() {
-                    let mut st = state.lock().await;
-                    st.seedable.insert(file_info.hash.clone(), local_path.clone());
-                    st.seed_gen += 1;
+                    state.lock().await.seedable.insert(file_info.hash.clone(), local_path.clone());
                 }
                 match result {
                     // Already there with the right content: nothing was
@@ -992,6 +1003,11 @@ async fn run_sync(
                             undo_added.push(recorded);
                         }
                     }
+                    // Stopped by Cancel before it started (Party mode): not a
+                    // failure, and the next sync gets it.
+                    // A file that never started counts the sync as cancelled
+                    // (Cancel during the last one would otherwise read "done").
+                    Err(e) if e == SYNC_CANCELLED => cancelled = true,
                     Err(e) => {
                         files_done += 1;
                         sync_errors.push(format!("{}: {}", file_info.relative_path, crate::utils::plain_io_error(&e)));

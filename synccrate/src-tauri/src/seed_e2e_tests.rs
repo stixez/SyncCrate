@@ -411,6 +411,7 @@ async fn cancel_during_a_friend_transfer_stops_without_the_host_sending_it() {
     assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
     assert!(!file_exists(&bo.dir, &set[0].0), "the host didn't send it after Cancel");
     assert!(no_leftover_temp_files(&bo.dir));
+    assert_eq!(bo.state.lock().await.room_local.0.phase, crate::room::Phase::Idle, "a cancel isn't shown as a failed sync");
 }
 
 #[tokio::test]

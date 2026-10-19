@@ -255,3 +255,38 @@ async fn a_friend_kicked_mid_sync_leaves_cleanly_and_does_not_reconnect_tcp() {
     let (_, payload) = recorded.iter().find(|(e, _)| e == "peer-disconnected").unwrap();
     assert_eq!(payload["clean"], true, "a kick is a clean leave (no auto-reconnect): {payload}");
 }
+
+#[tokio::test]
+async fn the_party_secret_changes_when_a_friend_leaves_tcp() {
+    let _g = e2e_guard().await;
+    let _party = party(true);
+    let (_host, port, _) = host_with(&[("Mods/a.package", b"A")]).await;
+    let (ann, _, _) = join(port, "room-token-ann", "Ann").await;
+    let (bo, _, _) = join(port, "room-token-bo", "Bo").await;
+    until("Ann to see both", room_has(&ann, |r| r.members.len() == 2)).await;
+    let st = ann.clone();
+    until(
+        "Ann to have the room's secret",
+        Box::new(move || {
+            let st = st.clone();
+            Box::pin(async move { !st.lock().await.room_view.token.is_empty() })
+        }),
+    )
+    .await;
+    let before = ann.lock().await.room_view.token.clone();
+    assert_eq!(bo.lock().await.room_view.token, before, "both members have it");
+    leave(&bo).await;
+    let st = ann.clone();
+    let old = before.clone();
+    until(
+        "a new secret after Bo left",
+        Box::new(move || {
+            let (st, old) = (st.clone(), old.clone());
+            Box::pin(async move {
+                let t = st.lock().await.room_view.token.clone();
+                !t.is_empty() && t != old
+            })
+        }),
+    )
+    .await;
+}

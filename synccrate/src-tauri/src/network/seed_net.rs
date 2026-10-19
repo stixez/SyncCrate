@@ -114,10 +114,29 @@ pub async fn ensure_endpoint(state: &Arc<Mutex<AppState>>, app: &Events) {
             let mut st = state.lock().await;
             if st.seed_ep.is_none() {
                 st.seed_addrs = addrs;
+                st.seed_addrs_auto = true;
                 st.seed_ep = Some(ep);
             }
         }
         Err(e) => log::info!("Party mode: no endpoint for passing files on: {e}"),
+    }
+}
+
+/// Keep our advertised LAN addresses current (Wi-Fi to Ethernet, a new DHCP
+/// lease): friends dial what we last reported. Only addresses we made.
+pub async fn refresh_addrs(state: &Arc<Mutex<AppState>>) {
+    let ep = {
+        let st = state.lock().await;
+        if !st.seed_addrs_auto {
+            return;
+        }
+        let Some(ep) = st.seed_ep.clone() else { return };
+        ep
+    };
+    let addrs = tokio::task::spawn_blocking(move || lan_addrs(&ep)).await.unwrap_or_default();
+    let mut st = state.lock().await;
+    if st.seed_addrs != addrs {
+        st.seed_addrs = addrs;
     }
 }
 
@@ -135,11 +154,29 @@ fn allowed(st: &AppState, node: &str, token: &str) -> bool {
     roster(st).is_some_and(|(nodes, t)| nodes.contains(node) && t == token)
 }
 
-/// The host's shared files by hash (the only content we ever serve), and
-/// where we have each: received this session, or scanned with that hash.
-/// Cached until either file list or the received set changes: every
-/// friend's request asks, and building it clones every path.
-fn servable(st: &mut AppState) -> Arc<HashMap<String, (u64, String)>> {
+/// What we can serve: the host's shared files by hash (the only content we
+/// ever serve) with their sizes, and the ones our scanned files have.
+/// Files received this session are looked up in `seedable` on top: adding
+/// one must not rebuild this (it clones every path) on every download.
+#[derive(Debug, Default)]
+pub struct Servable {
+    shared: HashMap<String, u64>,
+    local: HashMap<String, (u64, String)>,
+}
+
+impl Servable {
+    /// Where we have `hash` (with the host's size for it).
+    fn find(&self, hash: &str, seedable: &HashMap<String, String>) -> Option<(u64, String)> {
+        self.local.get(hash).cloned().or_else(|| Some((*self.shared.get(hash)?, seedable.get(hash)?.clone())))
+    }
+
+    fn prefixes(&self, seedable: &HashMap<String, String>) -> HashSet<u64> {
+        self.local.keys().chain(seedable.keys().filter(|h| self.shared.contains_key(*h))).filter_map(|h| seed::prefix(h)).collect()
+    }
+}
+
+/// Cached until either file list changes: every friend's request asks.
+fn servable(st: &mut AppState) -> Arc<Servable> {
     let Some(host) = st.connections.values().next().and_then(|c| c.remote_manifest.as_ref()) else { return Arc::default() };
     // `generated_at` is in seconds: two scans in one second must still
     // rebuild it, so the change counter is part of the key.
@@ -152,21 +189,14 @@ fn servable(st: &mut AppState) -> Arc<HashMap<String, (u64, String)>> {
             return map.clone();
         }
     }
-    let shared: HashMap<&str, u64> = host.files.values().filter(|f| !f.hash.is_empty()).map(|f| (f.hash.as_str(), f.size)).collect();
-    let mut out = HashMap::new();
+    let shared: HashMap<String, u64> = host.files.values().filter(|f| !f.hash.is_empty()).map(|f| (f.hash.clone(), f.size)).collect();
+    let mut local = HashMap::new();
     for f in st.local_manifest.files.values() {
-        if let Some(&size) = shared.get(f.hash.as_str()) {
-            if size == f.size {
-                out.insert(f.hash.clone(), (size, f.relative_path.clone()));
-            }
+        if shared.get(f.hash.as_str()) == Some(&f.size) {
+            local.insert(f.hash.clone(), (f.size, f.relative_path.clone()));
         }
     }
-    for (hash, path) in &st.seedable {
-        if let Some(&size) = shared.get(hash.as_str()) {
-            out.insert(hash.clone(), (size, path.clone()));
-        }
-    }
-    let map = Arc::new(out);
+    let map = Arc::new(Servable { shared, local });
     st.seed_cache = Some((key, map.clone()));
     map
 }
@@ -229,25 +259,31 @@ async fn serve_request(s: &mut PeerStream, state: &Arc<Mutex<AppState>>, remote:
         _ => return protocol::send_message(s, &Message::Error { message: "bad request".into() }).await,
     };
     // Again per request: a friend who left the room since is refused.
-    let (servable, base, uploads) = {
+    // Only what this request needs is worked out under the lock.
+    let (have, found, base, uploads) = {
         let mut st = state.lock().await;
         if !allowed(&st, remote, &token) {
             drop(st);
             return protocol::send_message(s, &Message::Error { message: "not in this room".into() }).await;
         }
-        (servable(&mut st), st.active_game_path().ok(), st.seed_uploads.clone())
+        let servable = servable(&mut st);
+        let (have, found) = match &msg {
+            Message::SeedHaveRequest { .. } => (servable.prefixes(&st.seedable), None),
+            Message::SeedFileRequest { hash, .. } => (HashSet::new(), servable.find(hash, &st.seedable)),
+            _ => (HashSet::new(), None),
+        };
+        (have, found, st.active_game_path().ok(), st.seed_uploads.clone())
     };
     match msg {
         Message::SeedHaveRequest { prefixes, .. } => {
             let Some(asked) = seed::decode_prefixes(&prefixes) else {
                 return protocol::send_message(s, &Message::Error { message: "bad request".into() }).await;
             };
-            let have: HashSet<u64> = servable.keys().filter_map(|h| seed::prefix(h)).collect();
             let bits: Vec<bool> = asked.iter().map(|p| have.contains(p)).collect();
             protocol::send_message(s, &Message::SeedHave { bits: seed::encode_bits(&bits) }).await
         }
         Message::SeedFileRequest { hash, size, .. } => {
-            let (Some(base), Some((want, rel))) = (base, servable.get(&hash).cloned()) else {
+            let (Some(base), Some((want, rel))) = (base, found) else {
                 return protocol::send_message(s, &Message::Error { message: "missing".into() }).await;
             };
             if want != size {

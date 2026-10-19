@@ -168,6 +168,8 @@ pub async fn start_host(
     {
         let mut app_state = state.lock().await;
         app_state.session_type = SessionType::Host;
+        // A new session, a new Party-mode secret.
+        app_state.room_token = crate::room::new_token();
         app_state.session_port = port;
         app_state.session_name = name.clone();
         app_state.local_display_name = name.clone();

@@ -179,15 +179,72 @@ fn local_index(base: &str, files: &[FileInfo]) -> CcIndex {
     CcIndex::from_files(ids)
 }
 
+/// The host's last index, by what it was built from (folder, file list
+/// generation, permissions), and whether a build is running.
+type HostIndexKey = (String, u64, usize, String);
+static HOST_INDEX: std::sync::Mutex<Option<(HostIndexKey, Arc<Vec<CcIndexFile>>)>> = std::sync::Mutex::new(None);
+static BUILDING: std::sync::Mutex<Option<HostIndexKey>> = std::sync::Mutex::new(None);
+/// How long a request waits for a build before answering "not ready".
+static READY_WAIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(2_000);
+
+#[cfg(test)]
+pub fn set_ready_wait_ms(ms: u64) {
+    READY_WAIT_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn cached(key: &HostIndexKey) -> Option<Arc<Vec<CcIndexFile>>> {
+    HOST_INDEX.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(k, _)| k == key).map(|(_, v)| v.clone())
+}
+
 /// Host side of `CcIndexRequest`: the shared, enabled Sims 4 packages the
-/// host would serve in its manifest. Empty for any other game.
-pub(crate) async fn host_cc_index(state: &Arc<Mutex<AppState>>) -> Vec<CcIndexFile> {
-    let files = {
+/// host would serve in its manifest (empty for any other game), and whether
+/// it's still being built. A cold 20k-package Mods folder takes minutes, so
+/// it's built in the background and the friend asks again: answering only
+/// when done kept the friend's stream (chat, syncs) waiting all that time.
+pub(crate) async fn host_cc_index(state: &Arc<Mutex<AppState>>) -> (Vec<CcIndexFile>, bool) {
+    let Some((key, files)) = host_index_input(state).await else { return (Vec::new(), false) };
+    if let Some(ready) = cached(&key) {
+        return ((*ready).clone(), false);
+    }
+    let start = {
+        let mut b = BUILDING.lock().unwrap_or_else(|e| e.into_inner());
+        let start = b.as_ref() != Some(&key);
+        if start {
+            *b = Some(key.clone());
+        }
+        start
+    };
+    if start {
+        let (k, base) = (key.clone(), key.0.clone());
+        tokio::task::spawn_blocking(move || {
+            let built = Arc::new(local_index(&base, &files).encode());
+            *HOST_INDEX.lock().unwrap_or_else(|e| e.into_inner()) = Some((k.clone(), built));
+            let mut b = BUILDING.lock().unwrap_or_else(|e| e.into_inner());
+            if b.as_ref() == Some(&k) {
+                *b = None;
+            }
+        });
+    }
+    let wait = std::time::Duration::from_millis(READY_WAIT_MS.load(std::sync::atomic::Ordering::Relaxed));
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(ready) = cached(&key) {
+            return ((*ready).clone(), false);
+        }
+        if started.elapsed() >= wait {
+            return (Vec::new(), true);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+async fn host_index_input(state: &Arc<Mutex<AppState>>) -> Option<(HostIndexKey, Vec<FileInfo>)> {
+    {
         let s = state.lock().await;
         if s.active_game != SIMS4 {
-            return Vec::new();
+            return None;
         }
-        let Ok(base) = s.active_game_path() else { return Vec::new() };
+        let base = s.active_game_path().ok()?;
         let files: Vec<FileInfo> = s
             .local_manifest
             .files
@@ -199,9 +256,11 @@ pub(crate) async fn host_cc_index(state: &Arc<Mutex<AppState>>) -> Vec<CcIndexFi
             })
             .cloned()
             .collect();
-        (base, files)
-    };
-    tokio::task::spawn_blocking(move || local_index(&files.0, &files.1).encode()).await.unwrap_or_default()
+        // Permissions change what's shared without a rescan.
+        let perms = format!("{:?}", { let mut p: Vec<_> = s.folder_permissions.iter().collect(); p.sort(); p });
+        let key = (base, s.local_manifest.generated_at, files.len(), perms);
+        Some((key, files))
+    }
 }
 
 /// The CC `data` (an item's data files) uses: the local packages, and the

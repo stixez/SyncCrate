@@ -228,6 +228,11 @@ pub struct RoomView {
     pub token: String,
 }
 
+/// A room secret (`RoomStatus::token`).
+pub fn new_token() -> String {
+    hex::encode(rand::random::<[u8; 16]>())
+}
+
 /// The host's Party mode switch, read from the config once and then kept
 /// here: every friend's report asks for it.
 static PARTY: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();

@@ -194,6 +194,9 @@ pub enum Message {
     CcIndexResponse {
         #[serde(default)]
         files: Vec<crate::sims_tray::CcIndexFile>,
+        /// Still reading its packages: ask again a little later.
+        #[serde(default)]
+        pending: bool,
     },
 }
 

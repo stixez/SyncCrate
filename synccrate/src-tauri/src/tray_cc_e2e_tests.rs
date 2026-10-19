@@ -109,3 +109,36 @@ async fn cc_the_host_adds_after_you_join_is_still_planned_tcp() {
     run_sync_now(&client_state).await.expect("sync");
     assert_eq!(read_file(&client_dir, "Mods/hair.package"), hair);
 }
+
+#[tokio::test]
+async fn a_host_still_reading_its_packages_answers_later_without_holding_the_stream_tcp() {
+    let _g = e2e_guard().await;
+    // Every first request finds the list "not ready"; the friend asks again.
+    crate::commands::tray_gallery::set_ready_wait_ms(0);
+    crate::network::transfer::set_cc_retry_ms(100);
+    struct Back;
+    impl Drop for Back {
+        fn drop(&mut self) {
+            crate::commands::tray_gallery::set_ready_wait_ms(2_000);
+            crate::network::transfer::set_cc_retry_ms(3_000);
+        }
+    }
+    let _back = Back;
+    let host_dir = temp_dir("traycc-pending-host");
+    let client_dir = temp_dir("traycc-pending-client");
+    write_file(&host_dir, "Mods/hair.package", &package(&[(T_CASP, HAIR, vec![1; 64], false)]));
+    write_household(&client_dir);
+    let host_state = make_state("sims4", &host_dir);
+    set_host(&host_state, "Host").await;
+    crate::commands::files::scan_files_inner(&host_state, None, true).await.unwrap();
+    let port = start_tcp_host(host_state.clone()).await;
+    let client_state = make_state("sims4", &client_dir);
+    crate::commands::files::scan_files_inner(&client_state, None, true).await.unwrap();
+    let peer_id = new_peer_id();
+    mark_pending_client(&client_state, &peer_id).await;
+    connect_client_tcp(client_state.clone(), port, &peer_id).await.expect("connect");
+
+    let report = check_tray_cc_inner(&client_state, None, false).await.expect("check");
+    assert_eq!(report.host, HostCc::Checked { files: 1 });
+    assert_eq!(report.items[0].from_host, ["Mods/hair.package"]);
+}

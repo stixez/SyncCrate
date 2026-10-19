@@ -77,6 +77,11 @@ pub async fn host_sync(state: &Arc<Mutex<AppState>>, app: &Events, peer_id: &str
     let before = st.room.len();
     st.room.retain(&connected);
     let mut changed = st.room.len() != before;
+    if changed {
+        // Someone left (or was removed): a new secret, so the one they had
+        // opens nothing. The rest get it on their next poll.
+        st.room_token = room::new_token();
+    }
     if connected.contains(peer_id) {
         changed |= st.room.update(peer_id, progress, seed, now_ms());
     }
@@ -124,6 +129,8 @@ pub async fn apply(state: &Arc<Mutex<AppState>>, app: &Events, status: (bool, St
     }
     if needs_endpoint {
         crate::network::seed_net::ensure_endpoint(state, app).await;
+    } else if party {
+        crate::network::seed_net::refresh_addrs(state).await;
     }
 }
 
