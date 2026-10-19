@@ -6,5 +6,6 @@ pub mod limiter;
 pub mod netutil;
 pub mod pin_guard;
 pub mod protocol;
+pub mod room_net;
 pub mod stream;
 pub mod transfer;

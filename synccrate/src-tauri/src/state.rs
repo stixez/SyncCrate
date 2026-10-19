@@ -431,6 +431,15 @@ pub struct AppState {
     /// Client side: our offer to the host, and whether the host takes offers.
     pub offer_out: Option<crate::offers::OutgoingOffer>,
     pub offers_available: bool,
+    /// Host: friends' latest progress reports (`crate::room`).
+    pub room: crate::room::HostRoom,
+    /// Client: the host answers `RoomSync` (`crate::room::FEATURE`).
+    pub room_available: bool,
+    /// Client: the room as the host last sent it.
+    pub room_view: crate::room::RoomView,
+    /// Client: our own progress for the room, and a change counter
+    /// (`network::room_net::set_local`).
+    pub room_local: (crate::room::RoomProgress, u64),
     /// Client: the host answers `CcIndexRequest` (`crate::sims_tray::FEATURE`).
     pub tray_cc_available: bool,
     /// Client: the host's CC index, fetched when the Tray gallery first asks.
@@ -560,6 +569,10 @@ impl Default for AppState {
             offers_in: HashMap::new(),
             offer_out: None,
             offers_available: false,
+            room: Default::default(),
+            room_available: false,
+            room_view: Default::default(),
+            room_local: Default::default(),
             tray_cc_available: false,
             host_cc_index: None,
             host_cc_error: None,

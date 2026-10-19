@@ -145,6 +145,22 @@ pub enum Message {
         #[serde(default)]
         reply: Option<crate::handoff::HandoffReply>,
     },
+    /// Client → host (feature `room`): our progress; the host answers with
+    /// the whole room. Between files during a sync, and on the idle poll.
+    RoomSync {
+        #[serde(default)]
+        progress: crate::room::RoomProgress,
+    },
+    /// Host → client, only as the reply to `RoomSync`.
+    RoomStatus {
+        #[serde(default)]
+        party: bool,
+        /// The reader's own id in `members`.
+        #[serde(default)]
+        you: String,
+        #[serde(default)]
+        members: Vec<crate::room::RoomMember>,
+    },
     /// Client → host (feature `tray_cc`): which CC ids the host's shared
     /// Sims 4 packages hold, to tell a friend what a Tray item is missing.
     CcIndexRequest,

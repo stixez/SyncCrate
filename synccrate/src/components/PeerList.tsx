@@ -1,11 +1,12 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Users, Monitor, X, ChevronDown, ChevronRight, Gamepad2, ArrowUpFromLine } from "lucide-react";
 import { useAppStore } from "../stores/useAppStore";
 import { formatBytes, formatRelative, plural } from "../lib/utils";
 import * as cmd from "../lib/commands";
 import { useLogStore } from "../stores/useLogStore";
 import { toastError } from "../lib/toast";
-import { Badge, LiveDot, Panel, ProgressBar, cx } from "./ui";
+import { Badge, LiveDot, Panel, ProgressBar, Toggle, cx } from "./ui";
+import { RoomProgressLine, useRoom } from "./RoomProgress";
 
 const PACK_TYPE_LABELS: Record<string, string> = {
   ExpansionPack: "Expansion Packs",
@@ -13,6 +14,34 @@ const PACK_TYPE_LABELS: Record<string, string> = {
   StuffPack: "Stuff Packs",
   Kit: "Kits",
 };
+
+/** Host: friends pass files they have on to each other (`crate::room`). */
+function PartyToggle() {
+  const [on, setOn] = useState<boolean | null>(null);
+  useEffect(() => {
+    cmd.getPartyMode().then(setOn).catch(() => setOn(true));
+  }, []);
+  if (on === null) return null;
+  return (
+    <Toggle
+      checked={on}
+      onChange={async (v) => {
+        setOn(v);
+        try {
+          await cmd.setPartyMode(v);
+        } catch (e) {
+          setOn(!v);
+          toastError(`Couldn't change Party mode: ${e}`);
+        }
+      }}
+      label={<span className="font-mono text-[11px] uppercase tracking-[0.08em] text-txt-dim">Party mode</span>}
+      ariaLabel="Party mode"
+      className="items-center"
+    />
+  );
+}
+
+const PARTY_HINT = "Party mode: friends who already have a file pass it on, so you aren't the only one sending. Up to 16 friends can join.";
 
 export default function PeerList() {
   const session = useAppStore((s) => s.session);
@@ -23,6 +52,8 @@ export default function PeerList() {
   const [confirmKick, setConfirmKick] = useState<string | null>(null);
 
   const isHost = session?.session_type === "Host";
+  const room = useRoom();
+  const memberFor = (id: string) => room.members.find((m) => m.id === id);
 
   const handleKick = async (peerId: string, peerName: string) => {
     try {
@@ -41,7 +72,7 @@ export default function PeerList() {
 
   if (!session || session.peers.length === 0) {
     return (
-      <Panel label="// Session" title="Who's connected" icon={<Users size={15} className="text-txt-muted" />}>
+      <Panel label="// Session" title="Who's connected" icon={<Users size={15} className="text-txt-muted" />} actions={isHost ? <span title={PARTY_HINT}><PartyToggle /></span> : undefined}>
         <p className="font-mono text-[11px] text-txt-muted flex items-center gap-2">
           <LiveDot tone="idle" />
           {isHost ? "Nobody has joined yet. Send your join code (above) to a friend and they'll show up here." : "Not connected yet."}
@@ -59,7 +90,12 @@ export default function PeerList() {
       label="// Session"
       title="Who's connected"
       icon={<Users size={15} className="text-neon" />}
-      actions={<Badge tone="neon" dot>{session.peers.length} online</Badge>}
+      actions={
+        <span className="flex items-center gap-4">
+          {isHost && <span title={PARTY_HINT}><PartyToggle /></span>}
+          <Badge tone="neon" dot>{session.peers.length} online</Badge>
+        </span>
+      }
       bodyClassName="px-0! pb-0!"
     >
       <div className="border-t border-border">
@@ -161,6 +197,10 @@ export default function PeerList() {
                   )}
                 </div>
               )}
+              {isHost && (() => {
+                const m = memberFor(peer.id);
+                return m?.progress && m.progress.phase !== "idle" ? <RoomProgressLine member={m} className="mt-2 ml-12" /> : null;
+              })()}
               {isHost && !isDownloading && dlProgress && dlProgress.files_sent > 0 && (
                 <div className="mt-2 ml-12 flex items-center gap-2 font-mono text-[11px] text-txt-dim">
                   <ArrowUpFromLine size={11} className="text-status-green" />
@@ -216,6 +256,22 @@ export default function PeerList() {
             </div>
           );
         })}
+        {!isHost && room.available && room.members.length > 0 && (
+          <div className="border-t border-border px-5 py-3">
+            <p className="hud-label mb-2">{`// Room · ${plural(room.members.length, "friend")}${room.party ? " · Party mode" : ""}`}</p>
+            <ul className="flex flex-col gap-2.5">
+              {room.members.map((m) => (
+                <li key={m.id} className="min-w-0">
+                  <p className="text-sm truncate flex items-center gap-2">
+                    {m.name}
+                    {m.id === room.you && <Badge tone="neutral">You</Badge>}
+                  </p>
+                  <RoomProgressLine member={m} className="mt-1" />
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
       </div>
     </Panel>
   );

@@ -818,3 +818,32 @@ export interface TrayCcReport {
   items: TrayCcView[];
   host: HostCc;
 }
+
+/** One friend's sync, as reported to the host (`crate::room`). */
+export interface RoomProgress {
+  phase: "idle" | "syncing" | "done" | "failed" | "unknown";
+  files_done: number;
+  files_total: number;
+  bytes_done: number;
+  bytes_total: number;
+  /** Of bytes_done, how much came from other friends (Party mode). */
+  from_friends: number;
+}
+
+export interface RoomMember {
+  id: string;
+  name: string;
+  /** Null: an older version, or no report yet. */
+  progress: RoomProgress | null;
+  /** Bytes per second, measured by the host. */
+  speed: number;
+}
+
+export interface RoomView {
+  /** False with an older host: show the plain peer list. */
+  available: boolean;
+  party: boolean;
+  /** Your id in members (empty on the host). */
+  you: string;
+  members: RoomMember[];
+}

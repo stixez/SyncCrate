@@ -540,6 +540,14 @@ pub(crate) async fn execute_sync_inner(
     }
 
     let result = run_sync(state, &events, &plan, &base_path, &resolved_id, presync_backup_id, history_capture, history_not_kept).await;
+    if result.is_err() {
+        // It stopped before reporting how it ended: the room must not show
+        // this friend "syncing" for the rest of the session.
+        let mut st = state.lock().await;
+        let mut p = st.room_local.0.clone();
+        p.phase = crate::room::Phase::Failed;
+        crate::network::room_net::set_local(&mut st, p);
+    }
 
     {
         let mut app_state = state.lock().await;
@@ -735,6 +743,16 @@ async fn run_sync(
     let mut files_received = 0u64;
     let started = std::time::Instant::now();
     let state_arc = state.clone();
+    let room_progress = |phase, files_done, bytes_done| crate::room::RoomProgress {
+        phase,
+        files_done,
+        files_total: total_files,
+        bytes_done,
+        bytes_total: plan.total_bytes,
+        from_friends: 0,
+    };
+    crate::network::room_net::set_local(&mut *state.lock().await, room_progress(crate::room::Phase::Syncing, 0, 0));
+    let mut last_room_poll: Option<std::time::Instant> = None;
 
     let plan_hash = plan
         .plan_hash
@@ -780,6 +798,8 @@ async fn run_sync(
             cancelled = true;
             break;
         }
+        crate::network::room_net::set_local(&mut *state.lock().await, room_progress(crate::room::Phase::Syncing, files_done, bytes_done));
+        crate::network::room_net::sync_poll(state, app, peer_id, &mut last_room_poll).await;
         let action_path = match action {
             SyncAction::SendToRemote(f) => Some(&f.relative_path),
             SyncAction::ReceiveFromRemote(f) => Some(&f.relative_path),
@@ -1008,6 +1028,15 @@ async fn run_sync(
     if files_received > 0 && read_sync_config().clear_cache_after_sync {
         clear_post_sync_caches(state, app, base_path).await;
     }
+
+    let phase = if cancelled {
+        crate::room::Phase::Idle
+    } else if sync_errors.is_empty() {
+        crate::room::Phase::Done
+    } else {
+        crate::room::Phase::Failed
+    };
+    crate::network::room_net::set_local(&mut *state.lock().await, room_progress(phase, files_done, bytes_done));
 
     let _ = app.emit(
         "sync-complete",
@@ -1351,6 +1380,10 @@ pub struct SyncConfig {
     /// The hosting port picked in Settings (lost on restart before).
     #[serde(default)]
     pub session_port: Option<u16>,
+    /// Hosting: friends pass files they already have on to each other
+    /// (`crate::room`), and a session takes `room::MAX_PARTY_PEERS`.
+    #[serde(default = "default_true")]
+    pub party_mode: bool,
 }
 
 /// Per game, so a list can't grow without bound.
@@ -1378,6 +1411,7 @@ impl Default for SyncConfig {
             keep_file_history: true,
             always_skip: std::collections::HashMap::new(),
             session_port: None,
+            party_mode: true,
         }
     }
 }
@@ -1681,6 +1715,7 @@ mod tests {
             keep_file_history: false,
             always_skip: Default::default(),
             session_port: None,
+            party_mode: true,
         };
         let json = serde_json::to_string(&config).expect("serialize");
         let parsed: SyncConfig = serde_json::from_str(&json).expect("deserialize");

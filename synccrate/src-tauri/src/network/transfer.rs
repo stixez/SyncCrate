@@ -74,7 +74,7 @@ fn decompress_chunk(data: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 /// Sanitize GameInfo received from an untrusted peer.
-fn sanitize_game_info(info: GameInfo) -> GameInfo {
+pub(crate) fn sanitize_game_info(info: GameInfo) -> GameInfo {
     let game_version = info.game_version.map(|v| {
         v.chars()
             .filter(|c| !c.is_control())
@@ -194,7 +194,12 @@ pub async fn run_listener(
 /// only counted peers that had finished the handshake, so thousands of
 /// half-open connections could each hold a buffer before the PIN check.
 static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-const MAX_IN_FLIGHT: usize = MAX_PEERS + 8;
+/// Why a full host turns a friend away.
+fn full_message(max: usize) -> String {
+    format!("This host already has {max} friends connected. Try again when someone leaves.")
+}
+
+const MAX_IN_FLIGHT: usize = crate::room::MAX_PARTY_PEERS + 8;
 
 pub(crate) struct HandshakeSlot;
 
@@ -331,9 +336,18 @@ pub async fn serve_incoming(
     // Enforce connection limit
     {
         let app_state = state.lock().await;
-        if app_state.connections.len() >= MAX_PEERS {
-            log::warn!("Rejecting connection from {} — max peers ({}) reached", label, MAX_PEERS);
-            // Dropping the stream closes it; the peer sees the connection end
+        let max = crate::room::max_peers(MAX_PEERS);
+        if app_state.connections.len() >= max {
+            drop(app_state);
+            log::warn!("Rejecting connection from {} — max peers ({}) reached", label, max);
+            // Only closing it left the friend with "connection aborted".
+            // Bounded like the other refusals above.
+            let mut stream = stream;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                let _ = protocol::send_message(&mut stream, &Message::Error { message: full_message(max) }).await;
+                stream.close_gracefully().await;
+            })
+            .await;
             return;
         }
     }
@@ -484,7 +498,7 @@ async fn handle_client(
                 game_id: Some(our_game),
                 node_id: our_node,
                 crews,
-                features: vec![crate::chat::FEATURE.to_string(), crate::offers::FEATURE.to_string(), crate::handoff::FEATURE.to_string(), crate::registry::EXTERNAL_FOLDERS_FEATURE.to_string(), crate::sims_tray::FEATURE.to_string()],
+                features: vec![crate::chat::FEATURE.to_string(), crate::offers::FEATURE.to_string(), crate::handoff::FEATURE.to_string(), crate::registry::EXTERNAL_FOLDERS_FEATURE.to_string(), crate::sims_tray::FEATURE.to_string(), crate::room::FEATURE.to_string()],
             },
         )
         .await?;
@@ -511,14 +525,15 @@ async fn handle_client(
         }
         // Checked before the handshake too, but concurrent joins all passed
         // that check and could overshoot the limit.
-        if app_state.connections.len() >= MAX_PEERS {
+        let max = crate::room::max_peers(MAX_PEERS);
+        if app_state.connections.len() >= max {
             drop(app_state);
             // It already got a Welcome; without a reason it only saw the
             // connection close.
             let mut s = stream.lock().await;
-            let _ = protocol::send_message(&mut *s, &Message::Error { message: format!("This host already has {MAX_PEERS} friends connected. Try again when someone leaves.") }).await;
+            let _ = protocol::send_message(&mut *s, &Message::Error { message: full_message(max) }).await;
             s.close_gracefully().await;
-            return Err(format!("Rejecting {}: max peers ({}) reached", peer_label, MAX_PEERS));
+            return Err(format!("Rejecting {}: max peers ({}) reached", peer_label, max));
         }
         let peer = crate::state::PeerInfo {
             id: peer_id.clone(),
@@ -958,6 +973,11 @@ async fn handle_client(
             Message::Ping => {
                 // Keepalive — no-op, resets the idle timeout
             }
+            Message::RoomSync { progress } => {
+                let reply = crate::network::room_net::host_sync(&state, &app, &peer_id, progress).await;
+                let mut s = stream.lock().await;
+                protocol::send_message(&mut *s, &reply).await?;
+            }
             Message::CcIndexRequest => {
                 let files = crate::commands::tray_gallery::host_cc_index(&state).await;
                 let mut s = stream.lock().await;
@@ -1276,7 +1296,7 @@ pub(crate) async fn run_client_session(
                 game_id: Some(our_game),
                 node_id: our_node,
                 crews,
-                features: vec![crate::chat::FEATURE.to_string(), crate::offers::FEATURE.to_string(), crate::handoff::FEATURE.to_string(), crate::registry::EXTERNAL_FOLDERS_FEATURE.to_string(), crate::sims_tray::FEATURE.to_string()],
+                features: vec![crate::chat::FEATURE.to_string(), crate::offers::FEATURE.to_string(), crate::handoff::FEATURE.to_string(), crate::registry::EXTERNAL_FOLDERS_FEATURE.to_string(), crate::sims_tray::FEATURE.to_string(), crate::room::FEATURE.to_string()],
             },
         )
         .await?;
@@ -1312,7 +1332,7 @@ pub(crate) async fn run_client_session(
                         let _ = app.emit("crews-changed", serde_json::json!({}));
                     }
                 }
-                (name, clean_peer_text(&version, 32), supports_compression, game_id, host_node, (crate::chat::supports(&features), crate::offers::supports(&features), crate::handoff::supports(&features), features.iter().any(|f| f == crate::sims_tray::FEATURE)))
+                (name, clean_peer_text(&version, 32), supports_compression, game_id, host_node, (crate::chat::supports(&features), crate::offers::supports(&features), crate::handoff::supports(&features), features.iter().any(|f| f == crate::sims_tray::FEATURE), features.iter().any(|f| f == crate::room::FEATURE)))
             }
             // Shown to the user: a host must not be able to paste a novel into the UI.
             Message::Error { message } => return Err(clean_peer_text(&message, 300)),
@@ -1426,6 +1446,10 @@ pub(crate) async fn run_client_session(
         app_state.offers_available = host_chat.1;
         app_state.handoff_available = host_chat.2;
         app_state.tray_cc_available = host_chat.3;
+        app_state.room_available = host_chat.4;
+        app_state.room_view = Default::default();
+        // A new host must not see the last session's "done".
+        app_state.room_local = Default::default();
         app_state.host_cc_index = None;
         app_state.host_cc_error = None;
         app_state.host_proven = dialled_node.is_some();
@@ -1440,7 +1464,7 @@ pub(crate) async fn run_client_session(
 
     // Client message loop — keeps connection alive, handles host messages,
     // detects disconnects. Runs until the connection drops.
-    client_message_loop(state, app, stream, peer_id, host_name_for_loop, host_chat.0, host_chat.1, host_chat.2).await;
+    client_message_loop(state, app, stream, peer_id, host_name_for_loop, host_chat.0, host_chat.1, host_chat.2, host_chat.4).await;
 
     Ok(())
 }
@@ -1457,8 +1481,11 @@ async fn client_message_loop(
     chat: bool,
     offers: bool,
     handoff: bool,
+    room: bool,
 ) {
     let mut clean_disconnect = false;
+    let mut last_room = std::time::Instant::now() - crate::room::POLL;
+    let mut room_sent = u64::MAX;
     let mut last_handoff = std::time::Instant::now() - crate::network::handoff_net::POLL;
     let mut disconnect_reason = String::new();
     let mut last_ping = std::time::Instant::now();
@@ -1503,6 +1530,16 @@ async fn client_message_loop(
             None
         };
         let mut handoff_reply: Option<(String, Vec<crate::handoff::CrewSaves>)> = None;
+        // Our progress for the room (`crate::room`): on its poll, or at once
+        // when it changed (a sync started or finished).
+        let mut room_req = if room {
+            let st = state.lock().await;
+            let (progress, version) = st.room_local.clone();
+            (last_room.elapsed() >= crate::room::POLL || version != room_sent).then_some((progress, version))
+        } else {
+            None
+        };
+        let mut room_reply = None;
 
         // Try to read from stream without blocking sync operations.
         // try_lock avoids holding the stream while a file transfer is in progress.
@@ -1540,7 +1577,22 @@ async fn client_message_loop(
                     }
                     None => None,
                 };
-                if let Some(early) = offer_early.or(handoff_early) { early } else {
+                let room_early = match room_req.take().filter(|_| offer_early.is_none() && handoff_early.is_none()) {
+                    Some((progress, version)) => {
+                        last_room = std::time::Instant::now();
+                        let wait = poll_reply_wait(&s);
+                        match crate::network::room_net::round_trip(&mut s, progress, wait).await {
+                            Ok((status, pending)) => {
+                                room_sent = version;
+                                room_reply = status;
+                                pending.map(|m| Ok(Some(m)))
+                            }
+                            Err(e) => Some(Err(e)),
+                        }
+                    }
+                    None => None,
+                };
+                if let Some(early) = offer_early.or(handoff_early).or(room_early) { early } else {
                 match chat_req.take() {
                     Some((since, outgoing, synced, report_seq)) => {
                         last_chat = std::time::Instant::now();
@@ -1573,6 +1625,9 @@ async fn client_message_loop(
         }
         if let Some((node, saves)) = handoff_reply {
             crate::network::handoff_net::poll_apply(&state, &app, &node, saves).await;
+        }
+        if let Some(status) = room_reply {
+            crate::network::room_net::apply(&state, &app, status).await;
         }
 
         if let Some((batch, sent, reported)) = chat_reply {
@@ -2395,8 +2450,9 @@ pub async fn receive_file(
                 Message::FileChunk { .. } | Message::FileComplete { .. } if leftovers < MAX_LEFTOVER_MESSAGES => {
                     leftovers += 1;
                 }
-                // The Tray gallery's CC list, answered after it gave up.
-                Message::CcIndexResponse { .. } if leftovers < MAX_LEFTOVER_MESSAGES => {
+                // The Tray gallery's CC list or the room, answered after
+                // their poll gave up.
+                Message::CcIndexResponse { .. } | Message::RoomStatus { .. } if leftovers < MAX_LEFTOVER_MESSAGES => {
                     leftovers += 1;
                 }
                 _ => return Err("Expected FileHeader".to_string()),

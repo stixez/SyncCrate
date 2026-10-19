@@ -4,6 +4,7 @@ import { demoCompatIssues, demoExtraFolders, demoModIcon, demoModMetas, demoShar
 import type {
   ExtraFolder,
   TrayItem,
+  RoomView,
   TrayCcReport,
   SharedSavesView,
   IncomingOffer,
@@ -1001,4 +1002,18 @@ export async function checkTrayCc(keys: string[] | null, refreshHost = false): P
 /** A sync plan for the host's CC these items are missing; run it like any plan. */
 export async function planTrayCc(keys: string[], peerId?: string): Promise<SyncPlan> {
   return invoke("plan_tray_cc", { keys, peerId: peerId ?? null });
+}
+
+export async function getRoom(): Promise<RoomView> {
+  if (isDemoMode()) return { available: false, party: true, you: "", members: [] };
+  return invoke("get_room");
+}
+
+export async function getPartyMode(): Promise<boolean> {
+  if (isDemoMode()) return true;
+  return invoke("get_party_mode");
+}
+
+export async function setPartyMode(on: boolean): Promise<void> {
+  return invoke("set_party_mode", { on });
 }
