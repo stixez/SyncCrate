@@ -321,6 +321,11 @@ pub struct SeedSession {
     last_have: std::sync::Mutex<Option<std::time::Instant>>,
     refreshing: std::sync::atomic::AtomicBool,
     pub from_friends: std::sync::atomic::AtomicU64,
+    /// Friend downloads running now, and the most at once (tests).
+    in_flight: std::sync::atomic::AtomicUsize,
+    pub max_in_flight: std::sync::atomic::AtomicUsize,
+    /// Friends that answered "busy" (tests: we should never cause it alone).
+    pub busy: std::sync::atomic::AtomicUsize,
 }
 
 impl SeedSession {
@@ -342,6 +347,9 @@ impl SeedSession {
                 last_have: std::sync::Mutex::new(None),
                 refreshing: std::sync::atomic::AtomicBool::new(false),
                 from_friends: std::sync::atomic::AtomicU64::new(0),
+                in_flight: std::sync::atomic::AtomicUsize::new(0),
+                max_in_flight: std::sync::atomic::AtomicUsize::new(0),
+                busy: std::sync::atomic::AtomicUsize::new(0),
             })
         })
     }
@@ -453,9 +461,19 @@ impl SeedSession {
         }
     }
 
-    /// The friend to ask for `hash`, if any.
-    pub fn pick(&self, hash: &str) -> Option<String> {
-        self.planner().pick(seed::prefix(hash)?)
+    /// Whether a friend with a free slot has `hash`.
+    pub fn can_pick(&self, hash: &str) -> bool {
+        seed::prefix(hash).is_some_and(|f| self.planner().pick(f).is_some())
+    }
+
+    /// The friend to ask for `hash`, holding its slot: `release` it after
+    /// the download, whatever happened (it may not even have been asked).
+    pub fn reserve(&self, hash: &str) -> Option<String> {
+        self.planner().reserve(seed::prefix(hash)?)
+    }
+
+    pub fn release(&self, node: &str) {
+        self.planner().release(node);
     }
 
     /// Get `hash` from `node` into `tmp_path`, checked like any download.
@@ -468,10 +486,13 @@ impl SeedSession {
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
         };
+        let now = self.in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        self.max_in_flight.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
         let result = tokio::select! {
             r = self.fetch_inner(node, hash, size, tmp_path, label) => r,
             _ = cancelled => Err(fail("cancelled")),
         };
+        self.in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         match &result {
             Ok(()) => {
                 self.planner().served(node);
@@ -479,6 +500,9 @@ impl SeedSession {
             }
             Err(e) => {
                 let _ = tokio::fs::remove_file(tmp_path).await;
+                if e.busy {
+                    self.busy.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 self.planner().failed(node, file, e.busy);
                 if !e.busy {
                     // A broken or stalling stream: the connection may be

@@ -120,6 +120,10 @@ pub struct Planner {
     failures: HashMap<String, u32>,
     /// Files fetched from each friend, to spread the asking.
     served: HashMap<String, u64>,
+    /// Our downloads from each friend running now: never more than it serves
+    /// at once (`MAX_UPLOADS`), or the rest are refused as busy and come
+    /// from the host anyway, one after another.
+    in_flight: HashMap<String, usize>,
 }
 
 impl Planner {
@@ -128,13 +132,32 @@ impl Planner {
         self.have.insert(node.to_string(), have);
     }
 
-    /// A friend that has `file`, the least asked first; None: the host.
+    /// A friend that has `file` and a free slot, the least asked first;
+    /// None: the host.
     pub fn pick(&self, file: u64) -> Option<String> {
         self.have
             .iter()
-            .filter(|(node, have)| have.contains(&file) && !self.failed.contains(&((*node).clone(), file)) && self.failures.get(*node).is_none_or(|n| *n < MAX_FAILURES))
+            .filter(|(node, have)| {
+                have.contains(&file)
+                    && !self.failed.contains(&((*node).clone(), file))
+                    && self.failures.get(*node).is_none_or(|n| *n < MAX_FAILURES)
+                    && self.in_flight.get(*node).copied().unwrap_or(0) < MAX_UPLOADS
+            })
             .min_by_key(|(node, _)| (self.served.get(*node).copied().unwrap_or(0), (*node).clone()))
             .map(|(node, _)| node.clone())
+    }
+
+    /// `pick` and hold that friend's slot until `release`.
+    pub fn reserve(&mut self, file: u64) -> Option<String> {
+        let node = self.pick(file)?;
+        *self.in_flight.entry(node.clone()).or_default() += 1;
+        Some(node)
+    }
+
+    pub fn release(&mut self, node: &str) {
+        if let Some(n) = self.in_flight.get_mut(node) {
+            *n = n.saturating_sub(1);
+        }
     }
 
     pub fn served(&mut self, node: &str) {
@@ -154,6 +177,34 @@ impl Planner {
     pub fn drop_friend(&mut self, node: &str) {
         self.have.remove(node);
     }
+}
+
+/// Downloads a sync runs ahead of the current one (stage 3): files a friend
+/// has, fetched while the loop is on another file. The host still sends one
+/// file at a time, as before.
+pub const AHEAD: usize = 4;
+/// How far ahead the sync looks for such files.
+pub const AHEAD_SCAN: usize = 256;
+
+/// Which upcoming downloads to start now: `upcoming` is (action index, local
+/// path's match key) in plan order, `has_friend` says whether a friend has
+/// it. Never two at once for one destination (names that differ only in
+/// case are one file on Windows), nor one for the current file's.
+pub fn pick_ahead<'a>(upcoming: impl Iterator<Item = (usize, &'a str)>, has_friend: impl Fn(usize) -> bool, in_flight: &HashSet<String>, current: &str, slots: usize) -> Vec<usize> {
+    let mut taken: HashSet<&str> = HashSet::new();
+    let mut out = Vec::new();
+    for (index, key) in upcoming {
+        if out.len() >= slots {
+            break;
+        }
+        if key == current || in_flight.contains(key) || !taken.insert(key) {
+            continue;
+        }
+        if has_friend(index) {
+            out.push(index);
+        }
+    }
+    out
 }
 
 /// Party mode: shuffle the downloads among themselves (everything else keeps
@@ -239,6 +290,27 @@ mod tests {
         assert_eq!(p.pick(1), None, "a failed too often");
         p.drop_friend("b");
         assert_eq!(p.pick(2), None);
+    }
+
+    #[test]
+    fn a_friend_is_never_asked_for_more_than_it_serves_at_once() {
+        let mut p = Planner::default();
+        p.set_have("a", HashSet::from([1, 2, 3, 4]));
+        let held: Vec<String> = (1..=MAX_UPLOADS as u64).map(|f| p.reserve(f).unwrap()).collect();
+        assert_eq!(p.reserve(3), None, "a is full: the host");
+        p.release(&held[0]);
+        assert_eq!(p.reserve(3).as_deref(), Some("a"), "a slot came free");
+        p.release("unknown");
+    }
+
+    #[test]
+    fn running_ahead_skips_busy_destinations_and_files_no_friend_has() {
+        let upcoming = [(3, "mods/a.package"), (4, "mods/b.package"), (5, "mods/a.package"), (6, "mods/c.package"), (7, "mods/d.package"), (8, "mods/e.package")];
+        let in_flight: HashSet<String> = ["mods/c.package".to_string()].into();
+        let picked = pick_ahead(upcoming.iter().copied(), |i| i != 4, &in_flight, "mods/x.package", 3);
+        assert_eq!(picked, [3, 7, 8], "b: no friend; a twice: once; c: already running");
+        assert_eq!(pick_ahead(upcoming.iter().copied(), |_| true, &HashSet::new(), "mods/a.package", 10), [4, 6, 7, 8], "never the current file's destination");
+        assert!(pick_ahead(upcoming.iter().copied(), |_| true, &HashSet::new(), "", 0).is_empty());
     }
 
     #[test]

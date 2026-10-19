@@ -807,11 +807,25 @@ async fn run_sync(
     let mut undo_added: Vec<RecordedFile> = Vec::new();
     let mut undo_replaced: Vec<RecordedFile> = Vec::new();
     let mut undo_deleted: Vec<String> = Vec::new();
+    // Party mode: downloads already running ahead of the loop, by action
+    // index (`seed::AHEAD`), with their destination's match key. The loop
+    // still takes every result in plan order and books it as before.
+    let mut ahead: HashMap<usize, (String, tokio::task::JoinHandle<Result<bool, String>>)> = HashMap::new();
 
     for (index, action) in actions.iter().enumerate() {
-        if CANCEL_SYNC.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        if !cancelled && CANCEL_SYNC.swap(false, std::sync::atomic::Ordering::SeqCst) {
             cancelled = true;
-            break;
+        }
+        if cancelled {
+            // Nothing new starts, but downloads already running ahead still
+            // finish (or stop) and are booked below: a file they wrote must
+            // be in the undo record and the checkpoint.
+            if ahead.is_empty() {
+                break;
+            }
+            if !ahead.contains_key(&index) {
+                continue;
+            }
         }
         crate::network::room_net::set_local(&mut *state.lock().await, room_progress(crate::room::Phase::Syncing, files_done, bytes_done));
         crate::network::room_net::sync_poll(state, app, peer_id, &mut last_room_poll).await;
@@ -857,25 +871,85 @@ async fn run_sync(
                                 .collect();
                             session.refresh_have(remaining).await;
                         }
-                        session.pick(&file_info.hash).map(|node| (session.as_ref(), node))
+                        session.reserve(&file_info.hash).map(|node| (session.as_ref(), node))
                     }
                     None => None,
                 };
-                let result = transfer::receive_file(
-                    &state_arc,
-                    peer_id,
-                    base_path,
-                    transfer::ReceiveRequest {
-                        remote_path: &remote_path,
-                        local_path: &local_path,
-                        expected_hash: &file_info.hash,
-                        expected_size: Some(file_info.size),
-                        policy,
-                        modified_secs: Some(file_info.modified),
-                        seed: friend.as_ref().map(|(s, node)| (*s, node.as_str())),
-                    },
-                )
-                .await;
+                // Start the next few files a friend has, so they arrive while
+                // this one does.
+                if let (Some(session), false) = (&seeds, cancelled) {
+                    let slots = crate::seed::AHEAD.saturating_sub(ahead.len());
+                    if slots > 0 {
+                        let in_flight: HashSet<String> = ahead.values().map(|(k, _)| k.clone()).collect();
+                        let upcoming: Vec<(usize, String)> = actions
+                            .iter()
+                            .enumerate()
+                            .skip(index + 1)
+                            .take(crate::seed::AHEAD_SCAN)
+                            .filter_map(|(j, a)| match a {
+                                SyncAction::ReceiveFromRemote(f) if !ahead.contains_key(&j) && !f.hash.is_empty() && !excluded.contains(f.relative_path.as_str()) => {
+                                    let (remote, local, _) = receive_target(plan, f);
+                                    // The same check the loop makes at its turn: nothing
+                                    // outside the content folders is ever started.
+                                    (diff::path_accepted_by(&content_types, &local) && diff::path_accepted_by(&content_types, &remote)).then(|| (j, diff::match_key(&local)))
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        let has_friend = |j: usize| matches!(&actions[j], SyncAction::ReceiveFromRemote(f) if session.can_pick(&f.hash));
+                        let chosen = crate::seed::pick_ahead(upcoming.iter().map(|(j, k)| (*j, k.as_str())), has_friend, &in_flight, &diff::match_key(&local_path), slots);
+                        for j in chosen {
+                            let SyncAction::ReceiveFromRemote(f) = &actions[j] else { continue };
+                            let Some(node) = session.reserve(&f.hash) else { continue };
+                            let (remote, local, policy) = receive_target(plan, f);
+                            let key = diff::match_key(&local);
+                            let (st, pid, base, session, f) = (state.clone(), peer_id.to_string(), base_path.to_string(), session.clone(), f.clone());
+                            let task = tokio::spawn(async move {
+                                let result = transfer::receive_file(
+                                    &st,
+                                    &pid,
+                                    &base,
+                                    transfer::ReceiveRequest {
+                                        remote_path: &remote,
+                                        local_path: &local,
+                                        expected_hash: &f.hash,
+                                        expected_size: Some(f.size),
+                                        policy,
+                                        modified_secs: Some(f.modified),
+                                        seed: Some((session.as_ref(), node.as_str())),
+                                    },
+                                )
+                                .await;
+                                session.release(&node);
+                                result
+                            });
+                            ahead.insert(j, (key, task));
+                        }
+                    }
+                }
+                let result = match ahead.remove(&index) {
+                    Some((_, task)) => task.await.unwrap_or_else(|e| Err(format!("Download stopped: {e}"))),
+                    None => {
+                        transfer::receive_file(
+                            &state_arc,
+                            peer_id,
+                            base_path,
+                            transfer::ReceiveRequest {
+                                remote_path: &remote_path,
+                                local_path: &local_path,
+                                expected_hash: &file_info.hash,
+                                expected_size: Some(file_info.size),
+                                policy,
+                                modified_secs: Some(file_info.modified),
+                                seed: friend.as_ref().map(|(s, node)| (*s, node.as_str())),
+                            },
+                        )
+                        .await
+                    }
+                };
+                if let Some((s, node)) = &friend {
+                    s.release(node);
+                }
                 // Friends in a Party-mode room can get it from us now, before
                 // a rescan has its hash.
                 if seeds.is_some() && result.is_ok() && !file_info.hash.is_empty() {
@@ -1066,6 +1140,21 @@ async fn run_sync(
 
     if files_received > 0 && read_sync_config().clear_cache_after_sync {
         clear_post_sync_caches(state, app, base_path).await;
+    }
+
+    if let Some(s) = &seeds {
+        let mut st = state.lock().await;
+        st.seed_last_parallel = s.max_in_flight.load(std::sync::atomic::Ordering::SeqCst);
+        st.seed_last_busy = s.busy.load(std::sync::atomic::Ordering::SeqCst);
+    }
+    // Every download started ahead is booked at its turn; one left over
+    // would mean a file written outside the undo record, so wait for it
+    // rather than let it run on after the sync.
+    if !ahead.is_empty() {
+        log::warn!("Party mode: {} download(s) ahead were never booked", ahead.len());
+        for (_, (_, task)) in ahead.drain() {
+            let _ = task.await;
+        }
     }
 
     let phase = if cancelled {

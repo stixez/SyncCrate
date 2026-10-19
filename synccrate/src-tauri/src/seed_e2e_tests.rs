@@ -126,7 +126,10 @@ async fn the_second_friend_gets_everything_from_the_first() {
     assert_files(&ann, &set);
     sync(&bo).await;
     assert_files(&bo, &set);
-    assert_eq!(from_friends(&bo).await, total, "Ann had every file, so the host sent Bo nothing");
+    // Ann serves two at a time and the host one, side by side.
+    let got = from_friends(&bo).await;
+    assert!(got >= total / 2, "most came from Ann: {got} of {total}");
+    assert_eq!(bo.state.lock().await.seed_last_busy, 0, "Bo never asked Ann for more than she serves at once");
 }
 
 #[tokio::test]
@@ -144,7 +147,7 @@ async fn a_bad_copy_from_a_friend_comes_from_the_host_instead() {
     sync(&bo).await;
     assert_files(&bo, &set);
     let total: u64 = set.iter().map(|(_, c)| c.len() as u64).sum();
-    assert_eq!(from_friends(&bo).await, total - set[0].1.len() as u64, "the bad one came from the host");
+    assert!(from_friends(&bo).await <= total - set[0].1.len() as u64, "the bad one came from the host");
 }
 
 #[tokio::test]
@@ -408,4 +411,63 @@ async fn cancel_during_a_friend_transfer_stops_without_the_host_sending_it() {
     assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
     assert!(!file_exists(&bo.dir, &set[0].0), "the host didn't send it after Cancel");
     assert!(no_leftover_temp_files(&bo.dir));
+}
+
+#[tokio::test]
+async fn with_two_friends_downloads_run_side_by_side() {
+    let _g = e2e_guard().await;
+    let set = files(60, 40_000);
+    let (_host, port) = host_with(&set).await;
+    let ann = friend(port, "seed-par-ann", "Ann").await;
+    let cy = friend(port, "seed-par-cy", "Cy").await;
+    let bo = friend(port, "seed-par-bo", "Bo").await;
+    seeds_known(&[&ann, &cy, &bo], 3).await;
+    sync(&ann).await;
+    sync(&cy).await;
+
+    sync(&bo).await;
+    assert_files(&bo, &set);
+    let parallel = bo.state.lock().await.seed_last_parallel;
+    assert!(parallel >= 2, "friend downloads ran side by side: {parallel}");
+    assert!(parallel <= crate::seed::AHEAD + 1, "never more than the window: {parallel}");
+    assert!(from_friends(&bo).await > 0);
+}
+
+#[tokio::test]
+async fn cancel_while_downloads_run_ahead_books_every_file_written() {
+    let _g = e2e_guard().await;
+    let set = files(80, 60_000);
+    let (_host, port) = host_with(&set).await;
+    let ann = friend(port, "seed-pcancel-ann", "Ann").await;
+    let cy = friend(port, "seed-pcancel-cy", "Cy").await;
+    let bo = friend(port, "seed-pcancel-bo", "Bo").await;
+    seeds_known(&[&ann, &cy, &bo], 3).await;
+    sync(&ann).await;
+    sync(&cy).await;
+
+    compute_plan(&bo.state).await.expect("plan");
+    let running = spawn_sync(bo.state.clone());
+    let d = bo.dir.clone();
+    until(
+        "a few files to arrive",
+        Box::new(move || {
+            let d = d.clone();
+            Box::pin(async move { std::fs::read_dir(d.join("Mods")).map(|r| r.count() >= 8).unwrap_or(false) })
+        }),
+    )
+    .await;
+    crate::commands::sync::cancel_sync_inner(&bo.state).await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(30), running).await.expect("stops after Cancel");
+
+    assert!(no_leftover_temp_files(&bo.dir));
+    let on_disk: std::collections::BTreeSet<String> = set.iter().filter(|(p, _)| file_exists(&bo.dir, p)).map(|(p, _)| p.clone()).collect();
+    assert!(on_disk.len() < set.len(), "it really stopped early");
+    for (p, c) in &set {
+        if on_disk.contains(p) {
+            assert_eq!(&read_file(&bo.dir, p), c, "{p} complete and correct");
+        }
+    }
+    let record = crate::commands::undo::read_record_strict("sims4").unwrap().expect("an undo record");
+    let booked: std::collections::BTreeSet<String> = record.added.iter().map(|f| f.relative_path.clone()).collect();
+    assert_eq!(booked, on_disk, "every file written is in the undo record, and only those");
 }
