@@ -26,6 +26,9 @@ pub const MAX_HAVE_QUERY: usize = 200_000;
 /// A friend that refused or failed a file is not asked for it again, and
 /// after this many failures not at all this sync.
 const MAX_FAILURES: u32 = 3;
+/// "Busy" answers a friend may give in one sync before it's left out: an
+/// honest one is busy now and then, one that always is only costs us time.
+const MAX_BUSY: u32 = 20;
 
 /// Where friends can reach this friend's seed: its iroh id and LAN
 /// addresses (`ip:port`).
@@ -124,6 +127,7 @@ pub struct Planner {
     /// at once (`MAX_UPLOADS`), or the rest are refused as busy and come
     /// from the host anyway, one after another.
     in_flight: HashMap<String, usize>,
+    busy: HashMap<String, u32>,
 }
 
 impl Planner {
@@ -170,6 +174,13 @@ impl Planner {
         self.failed.insert((node.to_string(), file));
         if !busy {
             *self.failures.entry(node.to_string()).or_default() += 1;
+        } else {
+            let n = self.busy.entry(node.to_string()).or_default();
+            *n += 1;
+            if *n >= MAX_BUSY {
+                // Counted as failures from here, so `pick` skips it.
+                self.failures.insert(node.to_string(), MAX_FAILURES);
+            }
         }
     }
 
@@ -305,6 +316,18 @@ mod tests {
         p.release(&held[0]);
         assert_eq!(p.reserve(3).as_deref(), Some("a"), "a slot came free");
         p.release("unknown");
+    }
+
+    #[test]
+    fn a_friend_that_is_always_busy_is_left_out() {
+        let mut p = Planner::default();
+        p.set_have("a", (0..100).collect());
+        for f in 0..MAX_BUSY as u64 - 1 {
+            p.failed("a", f, true);
+        }
+        assert!(p.pick(99).is_some(), "busy now and then is fine");
+        p.failed("a", 98, true);
+        assert_eq!(p.pick(99), None, "always busy: left out");
     }
 
     #[test]

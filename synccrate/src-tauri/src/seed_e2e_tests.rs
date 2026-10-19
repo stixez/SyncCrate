@@ -148,6 +148,8 @@ async fn a_bad_copy_from_a_friend_comes_from_the_host_instead() {
     assert_files(&bo, &set);
     let total: u64 = set.iter().map(|(_, c)| c.len() as u64).sum();
     assert!(from_friends(&bo).await <= total - set[0].1.len() as u64, "the bad one came from the host");
+    let bad = hex_hash(&set[0].1);
+    assert!(ann.state.lock().await.seed_served.contains(&bad), "Ann really sent her bad copy (and it was refused)");
 }
 
 #[tokio::test]
@@ -550,4 +552,59 @@ async fn after_cancel_queued_host_fallbacks_do_not_download() {
     // (never cut mid-file); nothing queued behind it starts.
     assert!(after <= at_cancel + 1, "{at_cancel} at Cancel, {after} after");
     assert!(no_leftover_temp_files(&bo.dir));
+}
+
+#[tokio::test]
+async fn friends_keep_passing_files_on_after_someone_leaves_mid_sync() {
+    let _g = e2e_guard().await;
+    // Slow enough that the sync is still running when Cy leaves.
+    crate::network::limiter::set_rate(1024 * 1024);
+    struct Unlimit;
+    impl Drop for Unlimit {
+        fn drop(&mut self) {
+            crate::network::limiter::set_rate(0);
+        }
+    }
+    let _unlimit = Unlimit;
+    let set = files(40, 250_000);
+    let (_host, port) = host_with(&set).await;
+    let ann = friend(port, "seed-rot-ann", "Ann").await;
+    let cy = friend(port, "seed-rot-cy", "Cy").await;
+    let bo = friend(port, "seed-rot-bo", "Bo").await;
+    seeds_known(&[&ann, &cy, &bo], 3).await;
+    sync(&ann).await;
+    sync(&cy).await;
+
+    compute_plan(&bo.state).await.expect("plan");
+    let token = bo.state.lock().await.room_view.token.clone();
+    let running = spawn_sync(bo.state.clone());
+    let st = bo.state.clone();
+    until(
+        "Bo to get a first file from a friend",
+        Box::new(move || {
+            let st = st.clone();
+            Box::pin(async move { st.lock().await.room_local.0.from_friends > 0 })
+        }),
+    )
+    .await;
+    {
+        // Cy leaves: the host rotates the room's secret.
+        let mut s = cy.state.lock().await;
+        s.connections.clear();
+        s.session_type = crate::state::SessionType::None;
+    }
+    let st = bo.state.clone();
+    until(
+        "Bo to get the new secret",
+        Box::new(move || {
+            let (st, old) = (st.clone(), token.clone());
+            Box::pin(async move { st.lock().await.room_view.token != old })
+        }),
+    )
+    .await;
+    let at_rotation = bo.state.lock().await.room_local.0.from_friends;
+    let _ = tokio::time::timeout(Duration::from_secs(120), running).await.expect("sync finished");
+    assert_files(&bo, &set);
+    let after = bo.state.lock().await.room_local.0.from_friends;
+    assert!(after > at_rotation, "Ann still served Bo after the secret changed ({at_rotation} -> {after})");
 }

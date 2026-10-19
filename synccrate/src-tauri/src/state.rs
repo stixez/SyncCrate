@@ -459,6 +459,9 @@ pub struct AppState {
     pub room_token: String,
     /// `seed_addrs` come from this PC's interfaces (kept current), not a test.
     pub seed_addrs_auto: bool,
+    /// Tests: hashes we started sending to friends.
+    #[cfg(test)]
+    pub seed_served: Vec<String>,
     /// Client: our own progress for the room, and a change counter
     /// (`network::room_net::set_local`).
     pub room_local: (crate::room::RoomProgress, u64),
@@ -605,6 +608,8 @@ impl Default for AppState {
             seed_last_busy: 0,
             room_token: crate::room::new_token(),
             seed_addrs_auto: false,
+            #[cfg(test)]
+            seed_served: Vec::new(),
             tray_cc_available: false,
             host_cc_index: None,
             host_cc_error: None,

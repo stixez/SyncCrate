@@ -2677,7 +2677,13 @@ pub(crate) async fn receive_file_body_limited(
                     }
                     window = (std::time::Instant::now(), bytes_written);
                 }
-                protocol::try_recv_message_capped(s, l.window, l.max_message).await.map_err(|e| (e, false))?.ok_or_else(|| ("Stopped sending".to_string(), false))?
+                // The whole message within the window: padded ones trickling
+                // in (64 KB per 30 s) passed a first-byte wait.
+                tokio::time::timeout(l.window, protocol::try_recv_message_capped(s, l.window, l.max_message))
+                    .await
+                    .map_err(|_| ("Too slow".to_string(), false))?
+                    .map_err(|e| (e, false))?
+                    .ok_or_else(|| ("Stopped sending".to_string(), false))?
             }
         };
         match msg {

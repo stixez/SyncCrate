@@ -33,9 +33,13 @@ const MAX_SEED_MESSAGE: usize = 4 * 1024 * 1024;
 const IDLE: Duration = Duration::from_secs(60);
 const CONNECT_WAIT: Duration = Duration::from_secs(3);
 const REPLY_WAIT: Duration = Duration::from_secs(5);
+/// A whole answer (not just its first byte) within this: a friend could
+/// otherwise trickle a padded 4 MB reply for half an hour.
+const ASK_DEADLINE: Duration = Duration::from_secs(15);
 /// How often a sync asks friends again what they have.
 const HAVE_REFRESH: Duration = Duration::from_secs(5);
 const CHUNK: usize = 65536;
+const NOT_IN_ROOM: &str = "not in this room";
 /// A friend transfer must keep moving, or it's cut off (and the file comes
 /// from the host): a friend trickling a byte every few seconds must not hold
 /// up a sync, or an upload slot, for ever. Progress, not a deadline per
@@ -43,7 +47,9 @@ const CHUNK: usize = 65536;
 pub const RECEIVE_LIMITS: crate::network::transfer::FriendLimits = crate::network::transfer::FriendLimits {
     // A 64 KB chunk is ~88 KB as JSON.
     max_message: 1024 * 1024,
-    min_bytes: 64 * 1024,
+    // 25 KB/s: a padded message trickling in still has to carry this much
+    // file data per window.
+    min_bytes: 256 * 1024,
     window: Duration::from_secs(10),
 };
 /// A write the reader doesn't take for this long: it stopped reading.
@@ -264,7 +270,7 @@ async fn serve_request(s: &mut PeerStream, state: &Arc<Mutex<AppState>>, remote:
         let mut st = state.lock().await;
         if !allowed(&st, remote, &token) {
             drop(st);
-            return protocol::send_message(s, &Message::Error { message: "not in this room".into() }).await;
+            return protocol::send_message(s, &Message::Error { message: NOT_IN_ROOM.into() }).await;
         }
         let servable = servable(&mut st);
         let (have, found) = match &msg {
@@ -292,6 +298,8 @@ async fn serve_request(s: &mut PeerStream, state: &Arc<Mutex<AppState>>, remote:
             let Ok(_upload) = uploads.try_acquire_owned() else {
                 return protocol::send_message(s, &Message::Error { message: "busy".into() }).await;
             };
+            #[cfg(test)]
+            state.lock().await.seed_served.push(hash.clone());
             send_file(s, &base, &rel, &hash, size).await
         }
         _ => unreachable!("checked above"),
@@ -347,7 +355,9 @@ fn fail(message: impl Into<String>) -> FetchError {
 /// One sync's friends: who has what, open connections, what came from them.
 pub struct SeedSession {
     ep: iroh::Endpoint,
-    token: String,
+    /// For the room's current secret: it changes when someone leaves, and a
+    /// copy taken at the start made every friend refuse the rest of the sync.
+    state: Arc<Mutex<AppState>>,
     friends: Vec<SeedInfo>,
     /// Friends that couldn't be reached or answered wrong: skipped for the
     /// rest of this sync (dialling them again cost seconds each time).
@@ -370,12 +380,12 @@ impl SeedSession {
         let st = state.lock().await;
         let ours = our_seed(&st)?;
         let ep = st.seed_ep.clone()?;
-        let (_, token) = roster(&st)?;
+        roster(&st)?;
         let friends: Vec<SeedInfo> = st.room_view.members.iter().filter_map(|m| m.seed.clone()).filter(|s| s.node != ours.node).collect();
         (!friends.is_empty()).then(|| {
             Arc::new(SeedSession {
                 ep,
-                token,
+                state: state.clone(),
                 friends,
                 dead: std::sync::Mutex::new(HashSet::new()),
                 conns: Mutex::new(HashMap::new()),
@@ -424,13 +434,21 @@ impl SeedSession {
         Ok(conn)
     }
 
+    async fn token(&self) -> String {
+        self.state.lock().await.room_view.token.clone()
+    }
+
     async fn ask(&self, friend: &SeedInfo, request: Message) -> Result<(PeerStream, Message), FetchError> {
-        let conn = self.connection(friend).await?;
-        let (send, recv) = tokio::time::timeout(REPLY_WAIT, conn.open_bi()).await.map_err(|_| fail("timed out")).and_then(|r| r.map_err(|e| fail(e.to_string())))?;
-        let mut s = PeerStream::iroh(conn, send, recv);
-        protocol::send_message(&mut s, &request).await.map_err(fail)?;
-        let reply = protocol::try_recv_message_capped(&mut s, REPLY_WAIT, MAX_SEED_MESSAGE).await.map_err(fail)?.ok_or_else(|| fail("no answer"))?;
-        Ok((s, reply))
+        tokio::time::timeout(ASK_DEADLINE, async {
+            let conn = self.connection(friend).await?;
+            let (send, recv) = tokio::time::timeout(REPLY_WAIT, conn.open_bi()).await.map_err(|_| fail("timed out")).and_then(|r| r.map_err(|e| fail(e.to_string())))?;
+            let mut s = PeerStream::iroh(conn, send, recv);
+            protocol::send_message(&mut s, &request).await.map_err(fail)?;
+            let reply = protocol::try_recv_message_capped(&mut s, REPLY_WAIT, MAX_SEED_MESSAGE).await.map_err(fail)?.ok_or_else(|| fail("no answer"))?;
+            Ok((s, reply))
+        })
+        .await
+        .map_err(|_| fail("too slow"))?
     }
 
     /// Whether `refresh_have` would ask now (building its list costs a pass
@@ -462,7 +480,17 @@ impl SeedSession {
             me.refreshing.store(false, std::sync::atomic::Ordering::SeqCst);
         };
         if first {
-            run.await;
+            // Awaited by the sync, so Cancel must reach it (each ask is also
+            // bounded by `ASK_DEADLINE`).
+            let cancelled = async {
+                while !crate::commands::sync::cancel_requested() {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            };
+            tokio::select! {
+                _ = run => {}
+                _ = cancelled => self.refreshing.store(false, std::sync::atomic::Ordering::SeqCst),
+            }
         } else {
             tokio::spawn(run);
         }
@@ -474,9 +502,10 @@ impl SeedSession {
             return;
         }
         let encoded = seed::encode_prefixes(&prefixes);
+        let token = self.token().await;
         let mut asks = tokio::task::JoinSet::new();
         for f in self.friends.iter().filter(|f| !self.is_dead(&f.node)).cloned() {
-            let (me, request) = (self.clone(), Message::SeedHaveRequest { token: self.token.clone(), prefixes: encoded.clone() });
+            let (me, request) = (self.clone(), Message::SeedHaveRequest { token: token.clone(), prefixes: encoded.clone() });
             asks.spawn(async move {
                 let result = me.ask(&f, request).await;
                 (f, result)
@@ -485,6 +514,9 @@ impl SeedSession {
         while let Some(Ok((friend, result))) = asks.join_next().await {
             let bits = match result {
                 Ok((_, Message::SeedHave { bits })) => seed::decode_bits(&bits, prefixes.len()),
+                // Mid-rotation of the room's secret (someone just left): it
+                // or we have the new one first. Ask again next round.
+                Ok((_, Message::Error { message })) if message == NOT_IN_ROOM => continue,
                 _ => None,
             };
             match bits {
@@ -559,10 +591,13 @@ impl SeedSession {
 
     async fn fetch_inner(&self, node: &str, hash: &str, size: u64, tmp_path: &std::path::Path, label: &str) -> Result<(), FetchError> {
         let friend = self.friends.iter().find(|f| f.node == node).ok_or_else(|| fail("not a friend"))?.clone();
-        let (mut s, reply) = self.ask(&friend, Message::SeedFileRequest { token: self.token.clone(), hash: hash.to_string(), size }).await?;
+        let token = self.token().await;
+        let (mut s, reply) = self.ask(&friend, Message::SeedFileRequest { token, hash: hash.to_string(), size }).await?;
         match reply {
             Message::FileHeader { size: got, hash: h, .. } if got == size && h == hash => {}
-            Message::Error { message } => return Err(FetchError { busy: message == "busy", message }),
+            // A rotation of the room's secret counts like busy: not this
+            // friend's fault, and it's fine again on the next poll.
+            Message::Error { message } => return Err(FetchError { busy: message == "busy" || message == NOT_IN_ROOM, message }),
             _ => return Err(fail("unexpected answer")),
         }
         crate::network::transfer::receive_file_body_limited(&mut s, tmp_path, size, hash, label, Some(RECEIVE_LIMITS)).await.map_err(|(e, _)| fail(e))
