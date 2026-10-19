@@ -238,7 +238,9 @@ async fn a_stranger_gets_nothing() {
 
     let stranger = seed_endpoint().await;
     let hash = hex_hash(&set[0].1);
-    let got = ask(&stranger, &ann, Message::SeedFileRequest { hash, size: set[0].1.len() as u64 }).await;
+    // Even with the room's token (a member could leak it): not on the roster.
+    let token = ann.state.lock().await.room_view.token.clone();
+    let got = ask(&stranger, &ann, Message::SeedFileRequest { token, hash, size: set[0].1.len() as u64 }).await;
     assert!(!matches!(got, Ok(Message::FileHeader { .. })), "not in the room: {got:?}");
 }
 
@@ -256,14 +258,116 @@ async fn only_the_hosts_files_are_ever_served() {
     write_file(&ann.dir, "Mods/private.package", &private);
     crate::commands::files::scan_files_inner(&ann.state, None, true).await.unwrap();
 
-    let got = ask(&bo.ep, &ann, Message::SeedFileRequest { hash: hex_hash(&private), size: private.len() as u64 }).await;
+    let token = bo.state.lock().await.room_view.token.clone();
+    assert!(!token.is_empty());
+    let got = ask(&bo.ep, &ann, Message::SeedFileRequest { token: token.clone(), hash: hex_hash(&private), size: private.len() as u64 }).await;
     assert!(matches!(&got, Ok(Message::Error { message }) if message == "missing"), "{got:?}");
     // A shared one is served to the same friend.
-    let got = ask(&bo.ep, &ann, Message::SeedFileRequest { hash: hex_hash(&set[0].1), size: set[0].1.len() as u64 }).await;
+    let got = ask(&bo.ep, &ann, Message::SeedFileRequest { token: token.clone(), hash: hex_hash(&set[0].1), size: set[0].1.len() as u64 }).await;
     assert!(matches!(got, Ok(Message::FileHeader { .. })), "{got:?}");
+    // The same member without the room's token gets nothing.
+    let got = ask(&bo.ep, &ann, Message::SeedFileRequest { token: "guess".into(), hash: hex_hash(&set[0].1), size: set[0].1.len() as u64 }).await;
+    assert!(matches!(&got, Ok(Message::Error { message }) if message == "not in this room"), "{got:?}");
     // And a have-list never reveals the private one.
     let asked = vec![crate::seed::prefix(&hex_hash(&private)).unwrap(), crate::seed::prefix(&hex_hash(&set[1].1)).unwrap()];
-    let got = ask(&bo.ep, &ann, Message::SeedHaveRequest { prefixes: crate::seed::encode_prefixes(&asked) }).await;
+    let got = ask(&bo.ep, &ann, Message::SeedHaveRequest { token, prefixes: crate::seed::encode_prefixes(&asked) }).await;
     let Ok(Message::SeedHave { bits }) = got else { panic!("{got:?}") };
     assert_eq!(crate::seed::decode_bits(&bits, 2), Some(vec![false, true]));
+}
+
+#[derive(Clone, Copy)]
+enum Misbehave {
+    /// Sends the header, then nothing.
+    Stall,
+    /// Sends half the file, then closes the stream.
+    DropMidFile,
+}
+
+/// A friend in the room that claims to have everything and then misbehaves.
+async fn bad_friend(port: u16, label: &str, how: Misbehave) -> Friend {
+    let dir = temp_dir(label);
+    let state = make_state("sims4", &dir);
+    let ep = seed_endpoint().await;
+    let port_ep = ep.bound_sockets().iter().find(|a| a.is_ipv4()).unwrap().port();
+    {
+        let mut st = state.lock().await;
+        st.local_display_name = "Mallory".into();
+        st.seed_ep = Some(ep.clone());
+        st.seed_addrs = vec![format!("127.0.0.1:{port_ep}")];
+    }
+    let accept = ep.clone();
+    tokio::spawn(async move {
+        while let Some(incoming) = accept.accept().await {
+            tokio::spawn(async move {
+                let Ok(conn) = incoming.await else { return };
+                while let Ok((send, recv)) = conn.accept_bi().await {
+                    let mut s = crate::network::stream::PeerStream::iroh(conn.clone(), send, recv);
+                    tokio::spawn(async move {
+                        let Ok(Some(msg)) = protocol::try_recv_message(&mut s, Duration::from_secs(10)).await else { return };
+                        match msg {
+                            Message::SeedHaveRequest { prefixes, .. } => {
+                                let n = crate::seed::decode_prefixes(&prefixes).unwrap().len();
+                                let _ = protocol::send_message(&mut s, &Message::SeedHave { bits: crate::seed::encode_bits(&vec![true; n]) }).await;
+                                tokio::time::sleep(Duration::from_secs(1)).await;
+                            }
+                            Message::SeedFileRequest { hash, size, .. } => {
+                                let _ = protocol::send_message(&mut s, &Message::FileHeader { path: hash.clone(), size, hash }).await;
+                                match how {
+                                    Misbehave::Stall => tokio::time::sleep(Duration::from_secs(120)).await,
+                                    Misbehave::DropMidFile => {
+                                        let half = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, vec![1u8; (size / 2) as usize]);
+                                        let _ = protocol::send_message(&mut s, &Message::FileChunk { data: half, offset: 0, compressed: false }).await;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    });
+                }
+            });
+        }
+    });
+    let peer = new_peer_id();
+    mark_pending_client(&state, &peer).await;
+    connect_client_tcp(state.clone(), port, &peer).await.expect("connect");
+    Friend { state, dir, ep }
+}
+
+async fn misbehaving_friend_case(how: Misbehave, label: &str) {
+    let set = files(1, 50_000);
+    let (_host, port) = host_with(&set).await;
+    let mal = bad_friend(port, &format!("{label}-mal"), how).await;
+    let bo = friend(port, &format!("{label}-bo"), "Bo").await;
+    seeds_known(&[&mal, &bo], 2).await;
+    let started = std::time::Instant::now();
+    sync(&bo).await;
+    assert_files(&bo, &set);
+    assert_eq!(from_friends(&bo).await, 0, "nothing came from the bad friend");
+    assert!(started.elapsed() < crate::network::seed_net::transfer_deadline(50_000) + Duration::from_secs(10), "{:?}", started.elapsed());
+}
+
+#[tokio::test]
+async fn a_friend_who_stalls_mid_file_is_cut_off_and_the_host_sends_it() {
+    let _g = e2e_guard().await;
+    misbehaving_friend_case(Misbehave::Stall, "seed-stall").await;
+}
+
+#[tokio::test]
+async fn a_friend_who_drops_mid_file_leaves_no_partial_file() {
+    let _g = e2e_guard().await;
+    misbehaving_friend_case(Misbehave::DropMidFile, "seed-drop").await;
+}
+
+#[tokio::test]
+async fn an_oversized_request_is_refused_unread() {
+    let _g = e2e_guard().await;
+    let set = files(1, 1_000);
+    let (_host, port) = host_with(&set).await;
+    let ann = friend(port, "seed-big-ann", "Ann").await;
+    let bo = friend(port, "seed-big-bo", "Bo").await;
+    seeds_known(&[&ann, &bo], 2).await;
+    let token = bo.state.lock().await.room_view.token.clone();
+    let huge = crate::seed::encode_prefixes(&vec![7u64; 600_000]);
+    let got = ask(&bo.ep, &ann, Message::SeedHaveRequest { token, prefixes: huge }).await;
+    assert!(!matches!(got, Ok(Message::SeedHave { .. })), "{got:?}");
 }

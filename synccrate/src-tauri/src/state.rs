@@ -446,6 +446,11 @@ pub struct AppState {
     pub seedable: HashMap<String, String>,
     /// Party mode: uploads to friends running at once (`seed::MAX_UPLOADS`).
     pub seed_uploads: Arc<tokio::sync::Semaphore>,
+    /// Party mode: what we can serve friends, and the file lists it was
+    /// built from (`seed_net::servable`).
+    pub seed_cache: Option<((u64, u64, usize, usize, usize), Arc<HashMap<String, (u64, String)>>)>,
+    /// Host: the room's secret for Party mode (`RoomStatus::token`).
+    pub room_token: String,
     /// Client: our own progress for the room, and a change counter
     /// (`network::room_net::set_local`).
     pub room_local: (crate::room::RoomProgress, u64),
@@ -586,6 +591,8 @@ impl Default for AppState {
             seed_addrs: Vec::new(),
             seedable: HashMap::new(),
             seed_uploads: Arc::new(tokio::sync::Semaphore::new(crate::seed::MAX_UPLOADS)),
+            seed_cache: None,
+            room_token: hex::encode(rand::random::<[u8; 16]>()),
             tray_cc_available: false,
             host_cc_index: None,
             host_cc_error: None,

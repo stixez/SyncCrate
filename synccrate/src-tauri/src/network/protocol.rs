@@ -163,18 +163,33 @@ pub enum Message {
         you: String,
         #[serde(default)]
         members: Vec<crate::room::RoomMember>,
+        /// Party mode: the secret friends show each other to be served
+        /// (`seed_net`). Only members get it; a node id alone proves nothing
+        /// on a LAN connection.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        token: String,
     },
     /// Client → host (feature `tray_cc`): which CC ids the host's shared
     /// Sims 4 packages hold, to tell a friend what a Tray item is missing.
     CcIndexRequest,
     /// Friend → friend (`seed::ALPN`): which of these files (`seed::prefix`)
     /// do you have?
-    SeedHaveRequest { prefixes: String },
+    /// `token`: the room's (`RoomStatus::token`); without it, nothing.
+    SeedHaveRequest {
+        #[serde(default)]
+        token: String,
+        prefixes: String,
+    },
     /// One bit per asked file (`seed::encode_bits`).
     SeedHave { bits: String },
     /// Friend → friend: send the file with this content. Answered like a
     /// host's `FileRequest` (`FileHeader`, chunks, `FileComplete`) or `Error`.
-    SeedFileRequest { hash: String, size: u64 },
+    SeedFileRequest {
+        #[serde(default)]
+        token: String,
+        hash: String,
+        size: u64,
+    },
     /// Host → client, only as the reply to `CcIndexRequest`.
     CcIndexResponse {
         #[serde(default)]
@@ -295,6 +310,17 @@ async fn recv_message_raw(stream: &mut PeerStream, max: usize, step_timeout: Opt
     }
 
     Ok(msg)
+}
+
+/// Like `try_recv_message`, for peers that never need big messages
+/// (friends in Party mode): anything over `max` is refused before it's read.
+pub async fn try_recv_message_capped(stream: &mut PeerStream, timeout: Duration, max: usize) -> Result<Option<Message>, String> {
+    match stream.wait_readable(timeout).await {
+        Ok(None) => Ok(None),
+        Ok(Some(false)) => Err("Connection closed by peer".to_string()),
+        Ok(Some(true)) => recv_message_raw(stream, max, Some(RECV_TIMEOUT)).await.map(Some),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 pub async fn recv_message(stream: &mut PeerStream) -> Result<Message, String> {

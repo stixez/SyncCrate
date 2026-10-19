@@ -180,6 +180,14 @@ impl HostRoom {
     /// can only report between files, so during one big file this is what
     /// keeps their line moving.
     pub fn snapshot(&self, peers: &[(String, String)], sending: &HashMap<String, Sending>, party: bool, now_ms: u64) -> Vec<RoomMember> {
+        // A seed id two friends claim belongs to neither: one of them would
+        // be posing as the other (ids are only claims on a LAN connection).
+        let mut claims: HashMap<&str, usize> = HashMap::new();
+        for (id, _) in peers {
+            if let Some(s) = self.entries.get(id).and_then(|e| e.seed.as_ref()) {
+                *claims.entry(s.node.as_str()).or_default() += 1;
+            }
+        }
         peers
             .iter()
             .take(MAX_PARTY_PEERS)
@@ -197,7 +205,7 @@ impl HostRoom {
                 }
                 // Seeds only in Party mode: switching it off stops friends
                 // asking each other on their next poll.
-                let seed = if party { e.and_then(|e| e.seed.clone()) } else { None };
+                let seed = if party { e.and_then(|e| e.seed.clone()).filter(|s| claims.get(s.node.as_str()) == Some(&1)) } else { None };
                 RoomMember { id: id.clone(), name: name.clone(), progress, speed, seed }
             })
             .collect()
@@ -213,6 +221,9 @@ pub struct RoomView {
     /// The reader's id in `members` (empty on the host).
     pub you: String,
     pub members: Vec<RoomMember>,
+    /// Party mode: the room's secret (never shown in the UI).
+    #[serde(skip)]
+    pub token: String,
 }
 
 /// The host's Party mode switch, read from the config once and then kept
@@ -358,5 +369,10 @@ mod tests {
         let on = &room.snapshot(&peers, &HashMap::new(), true, 1_000)[0];
         assert_eq!(on.seed.as_ref().unwrap().addrs, ["192.168.0.5:4000"]);
         assert_eq!(room.snapshot(&peers, &HashMap::new(), false, 1_000)[0].seed, None);
+
+        // Bo claims Ann's id: neither is used (one of them is lying).
+        room.update("b", syncing(0, 1), Some(crate::seed::SeedInfo { node: NODE.into(), addrs: vec!["192.168.0.9:4000".into()] }), 1_000);
+        let both = [("a".to_string(), "Ann".to_string()), ("b".to_string(), "Bo".to_string())];
+        assert!(room.snapshot(&both, &HashMap::new(), true, 1_000).iter().all(|m| m.seed.is_none()));
     }
 }

@@ -855,7 +855,7 @@ async fn run_sync(
                                     _ => None,
                                 })
                                 .collect();
-                            session.refresh_have(&remaining).await;
+                            session.refresh_have(remaining).await;
                         }
                         session.pick(&file_info.hash).map(|node| (session.as_ref(), node))
                     }

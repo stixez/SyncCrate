@@ -139,7 +139,23 @@ async fn accept_loop(ep: Endpoint, state: Arc<Mutex<AppState>>, app: Events) {
                 drop(incoming);
                 return;
             };
-            let conn = match incoming.await {
+            // What it wants and where from, before the TLS handshake: a
+            // Party-mode friend only takes friend-to-friend connections from
+            // the LAN, and nothing else is worth the handshake's work.
+            let mut accepting = match incoming.accept() {
+                Ok(a) => a,
+                Err(e) => {
+                    log::warn!("Incoming internet connection failed: {}", e);
+                    return;
+                }
+            };
+            let Ok(alpn) = accepting.alpn().await else { return };
+            let seeding = alpn == crate::seed::ALPN;
+            let from_lan = matches!(accepting.remote_addr(), iroh::endpoint::IncomingAddr::Ip(a) if crate::seed::is_lan_ip(a.ip()));
+            if (seeding && !(party && from_lan)) || (!seeding && !hosting) {
+                return;
+            }
+            let conn = match accepting.await {
                 Ok(c) => c,
                 Err(e) => {
                     log::warn!("Incoming internet connection failed: {}", e);
@@ -147,12 +163,9 @@ async fn accept_loop(ep: Endpoint, state: Arc<Mutex<AppState>>, app: Events) {
                 }
             };
             let remote = conn.remote_id();
-            if conn.alpn() == crate::seed::ALPN {
+            if seeding {
                 drop(slot);
                 crate::network::seed_net::serve(conn, state).await;
-                return;
-            }
-            if !hosting {
                 return;
             }
             // The client opens one bidirectional stream and speaks first (Hello).

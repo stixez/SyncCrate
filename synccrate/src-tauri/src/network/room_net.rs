@@ -59,7 +59,14 @@ pub fn host_view(st: &AppState) -> RoomView {
     peers.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then_with(|| a.0.cmp(&b.0)));
     let connected: std::collections::HashSet<&str> = st.connections.keys().map(String::as_str).collect();
     let sending = sending_for(&connected);
-    RoomView { available: true, party: room::party_mode(), you: String::new(), members: st.room.snapshot(&peers, &sending, room::party_mode(), now_ms()) }
+    let party = room::party_mode();
+    RoomView {
+        available: true,
+        party,
+        you: String::new(),
+        members: st.room.snapshot(&peers, &sending, party, now_ms()),
+        token: if party { st.room_token.clone() } else { String::new() },
+    }
 }
 
 /// Host side of `RoomSync`. Its panel only hears when the room changed.
@@ -77,13 +84,13 @@ pub async fn host_sync(state: &Arc<Mutex<AppState>>, app: &Events, peer_id: &str
     if changed {
         let _ = app.emit("room-updated", serde_json::json!({}));
     }
-    Message::RoomStatus { party: view.party, you: peer_id.to_string(), members: view.members }
+    Message::RoomStatus { party: view.party, you: peer_id.to_string(), members: view.members, token: view.token }
 }
 
 /// Send our progress and read the room. Runs with the stream lock held;
 /// the host answers at once. `Ok(Some(m))` hands back a message the caller
 /// must act on (a Disconnect, game info).
-pub async fn round_trip(s: &mut PeerStream, progress: RoomProgress, seed: Option<crate::seed::SeedInfo>, wait: std::time::Duration) -> Result<(Option<(bool, String, Vec<RoomMember>)>, Option<Message>), String> {
+pub async fn round_trip(s: &mut PeerStream, progress: RoomProgress, seed: Option<crate::seed::SeedInfo>, wait: std::time::Duration) -> Result<(Option<(bool, String, Vec<RoomMember>, String)>, Option<Message>), String> {
     protocol::send_message(s, &Message::RoomSync { progress, seed }).await?;
     loop {
         let Some(msg) = protocol::try_recv_message(s, wait).await? else {
@@ -93,7 +100,7 @@ pub async fn round_trip(s: &mut PeerStream, progress: RoomProgress, seed: Option
             return Err("The host stopped answering".into());
         };
         match msg {
-            Message::RoomStatus { party, you, members } => return Ok((Some((party, you, members)), None)),
+            Message::RoomStatus { party, you, members, token } => return Ok((Some((party, you, members, token)), None)),
             m @ (Message::Disconnect | Message::GameInfoExchange { .. }) => return Ok((None, Some(m))),
             other => log::debug!("Room poll: ignoring {:?}", other),
         }
@@ -101,9 +108,10 @@ pub async fn round_trip(s: &mut PeerStream, progress: RoomProgress, seed: Option
 }
 
 /// Keep the host's room for the panel.
-pub async fn apply(state: &Arc<Mutex<AppState>>, app: &Events, status: (bool, String, Vec<RoomMember>)) {
-    let (party, you, members) = status;
-    let view = RoomView { available: true, party, you: you.chars().take(64).collect(), members: room::clean_members(members) };
+pub async fn apply(state: &Arc<Mutex<AppState>>, app: &Events, status: (bool, String, Vec<RoomMember>, String)) {
+    let (party, you, members, token) = status;
+    let token: String = if party { token.chars().take(64).collect() } else { String::new() };
+    let view = RoomView { available: true, party, you: you.chars().take(64).collect(), members: room::clean_members(members), token };
     let party = view.party;
     let mut st = state.lock().await;
     let needs_endpoint = party && st.seed_ep.is_none();
