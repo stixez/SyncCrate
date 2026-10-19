@@ -1,0 +1,364 @@
+//! Party mode on the wire (`crate::seed` has the rules): friends serve each
+//! other files over iroh (`seed::ALPN`), and a sync asks friends before the
+//! host. One request per QUIC stream, so a stuck or bad answer only costs
+//! that file, which then comes from the host.
+use crate::event_sink::Events;
+use crate::network::protocol::{self, Message};
+use crate::network::stream::PeerStream;
+use crate::seed::{self, Planner, SeedInfo};
+use crate::state::{AppState, SessionType};
+use base64::Engine as _;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Mutex;
+
+/// Friends' connections served at once; past this, new ones are refused.
+const MAX_SERVED_CONNECTIONS: usize = 32;
+static SERVED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// A friend's connection with no request for this long is closed.
+const IDLE: Duration = Duration::from_secs(60);
+const CONNECT_WAIT: Duration = Duration::from_secs(3);
+const REPLY_WAIT: Duration = Duration::from_secs(5);
+/// How often a sync asks friends again what they have.
+const HAVE_REFRESH: Duration = Duration::from_secs(5);
+const CHUNK: usize = 65536;
+
+/// What this PC offers friends, for its room report: only as a friend in a
+/// Party-mode room, with an endpoint and a LAN address.
+pub fn our_seed(st: &AppState) -> Option<SeedInfo> {
+    if st.session_type != SessionType::Client || !st.room_view.party {
+        return None;
+    }
+    let ep = st.seed_ep.as_ref()?;
+    SeedInfo { node: crate::crews::node_id_hex(&ep.id()), addrs: st.seed_addrs.clone() }.cleaned()
+}
+
+/// The LAN addresses friends can reach `ep` on: every LAN IPv4 of this PC
+/// with the endpoint's port.
+pub fn lan_addrs(ep: &iroh::Endpoint) -> Vec<String> {
+    let Some(port) = ep.bound_sockets().iter().find(|a| a.is_ipv4()).map(|a| a.port()) else { return Vec::new() };
+    crate::network::netutil::local_ipv4_interfaces().into_iter().map(|i| format!("{}:{port}", i.addr)).collect()
+}
+
+/// In Party mode, make sure a friend can serve: the app's endpoint (built on
+/// first use) and its addresses. Tests put their own endpoint in first.
+pub async fn ensure_endpoint(state: &Arc<Mutex<AppState>>, app: &Events) {
+    if state.lock().await.seed_ep.is_some() {
+        return;
+    }
+    match crate::network::iroh_net::endpoint(state, app).await {
+        Ok(ep) => {
+            let addrs = lan_addrs(&ep);
+            let mut st = state.lock().await;
+            if st.seed_ep.is_none() {
+                st.seed_addrs = addrs;
+                st.seed_ep = Some(ep);
+            }
+        }
+        Err(e) => log::info!("Party mode: no endpoint for passing files on: {e}"),
+    }
+}
+
+/// Friends in our room who seed, by node id (the roster we serve).
+fn roster(st: &AppState) -> HashSet<String> {
+    if st.session_type != SessionType::Client || !st.room_view.party {
+        return HashSet::new();
+    }
+    st.room_view.members.iter().filter_map(|m| m.seed.as_ref().map(|s| s.node.clone())).collect()
+}
+
+/// The host's shared files by hash (the only content we ever serve), and
+/// where we have each: received this session, or scanned with that hash.
+fn servable(st: &AppState) -> HashMap<String, (u64, String)> {
+    let Some(host) = st.connections.values().next().and_then(|c| c.remote_manifest.as_ref()) else { return HashMap::new() };
+    let shared: HashMap<&str, u64> = host.files.values().filter(|f| !f.hash.is_empty()).map(|f| (f.hash.as_str(), f.size)).collect();
+    let mut out = HashMap::new();
+    for f in st.local_manifest.files.values() {
+        if let Some(&size) = shared.get(f.hash.as_str()) {
+            if size == f.size {
+                out.insert(f.hash.clone(), (size, f.relative_path.clone()));
+            }
+        }
+    }
+    for (hash, path) in &st.seedable {
+        if let Some(&size) = shared.get(hash.as_str()) {
+            out.insert(hash.clone(), (size, path.clone()));
+        }
+    }
+    out
+}
+
+/// Serve one friend's connection (already accepted, `seed::ALPN`).
+pub async fn serve(conn: iroh::endpoint::Connection, state: Arc<Mutex<AppState>>) {
+    let remote = crate::crews::node_id_hex(&conn.remote_id());
+    let n = SERVED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    struct Slot;
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            SERVED.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let _slot = Slot;
+    if n >= MAX_SERVED_CONNECTIONS || !roster(&*state.lock().await).contains(&remote) {
+        conn.close(1u32.into(), b"not in this room");
+        return;
+    }
+    // Direct only: a relayed friend gets its files from the host.
+    if !is_direct(&conn) {
+        conn.close(2u32.into(), b"relay");
+        return;
+    }
+    loop {
+        let (send, recv) = match tokio::time::timeout(IDLE, conn.accept_bi()).await {
+            Ok(Ok(s)) => s,
+            _ => return,
+        };
+        let mut s = PeerStream::iroh(conn.clone(), send, recv);
+        let state = state.clone();
+        let remote = remote.clone();
+        // Each stream on its own: a slow upload doesn't hold up a have-list.
+        tokio::spawn(async move {
+            let _ = serve_request(&mut s, &state, &remote).await;
+            s.close_gracefully().await;
+        });
+    }
+}
+
+fn is_direct(conn: &iroh::endpoint::Connection) -> bool {
+    conn.paths().iter().any(|p| p.is_selected() && p.is_ip())
+}
+
+async fn serve_request(s: &mut PeerStream, state: &Arc<Mutex<AppState>>, remote: &str) -> Result<(), String> {
+    let Some(msg) = protocol::try_recv_message(s, Duration::from_secs(10)).await? else { return Ok(()) };
+    // Again per request: a friend who left the room since is refused.
+    let (servable, base, uploads) = {
+        let st = state.lock().await;
+        if !roster(&st).contains(remote) {
+            return protocol::send_message(s, &Message::Error { message: "not in this room".into() }).await;
+        }
+        (servable(&st), st.active_game_path().ok(), st.seed_uploads.clone())
+    };
+    match msg {
+        Message::SeedHaveRequest { prefixes } => {
+            let Some(asked) = seed::decode_prefixes(&prefixes) else {
+                return protocol::send_message(s, &Message::Error { message: "bad request".into() }).await;
+            };
+            let have: HashSet<u64> = servable.keys().filter_map(|h| seed::prefix(h)).collect();
+            let bits: Vec<bool> = asked.iter().map(|p| have.contains(p)).collect();
+            protocol::send_message(s, &Message::SeedHave { bits: seed::encode_bits(&bits) }).await
+        }
+        Message::SeedFileRequest { hash, size } => {
+            let (Some(base), Some((want, rel))) = (base, servable.get(&hash).cloned()) else {
+                return protocol::send_message(s, &Message::Error { message: "missing".into() }).await;
+            };
+            if want != size {
+                return protocol::send_message(s, &Message::Error { message: "missing".into() }).await;
+            }
+            let Ok(_upload) = uploads.try_acquire_owned() else {
+                return protocol::send_message(s, &Message::Error { message: "busy".into() }).await;
+            };
+            send_file(s, &base, &rel, &hash, size).await
+        }
+        _ => protocol::send_message(s, &Message::Error { message: "bad request".into() }).await,
+    }
+}
+
+/// Stream one file like a host does. The receiver checks the hash, so a file
+/// that changed since only fails there.
+async fn send_file(s: &mut PeerStream, base: &str, rel: &str, hash: &str, size: u64) -> Result<(), String> {
+    use tokio::io::AsyncReadExt;
+    let path: PathBuf = match crate::utils::safe_join(base, rel) {
+        Ok(p) => p,
+        Err(_) => return protocol::send_message(s, &Message::Error { message: "missing".into() }).await,
+    };
+    let md = tokio::fs::symlink_metadata(&path).await.ok().filter(|m| m.file_type().is_file() && m.len() == size);
+    let Some(_) = md else { return protocol::send_message(s, &Message::Error { message: "missing".into() }).await };
+    let mut file = tokio::fs::File::open(&path).await.map_err(|e| e.to_string())?;
+    protocol::send_message(s, &Message::FileHeader { path: hash.to_string(), size, hash: hash.to_string() }).await?;
+    let mut buf = vec![0u8; CHUNK];
+    let mut offset = 0u64;
+    while offset < size {
+        let n = file.read(&mut buf).await.map_err(|e| e.to_string())?;
+        if n == 0 {
+            // Shrunk while sending: the receiver's size check fails it.
+            break;
+        }
+        crate::network::limiter::before_send(n as u64).await;
+        let data = base64::engine::general_purpose::STANDARD.encode(&buf[..n]);
+        protocol::send_message(s, &Message::FileChunk { data, offset, compressed: false }).await?;
+        offset += n as u64;
+    }
+    protocol::send_message(s, &Message::FileComplete { path: hash.to_string() }).await
+}
+
+/// Why a friend didn't deliver a file.
+#[derive(Debug)]
+pub struct FetchError {
+    /// Only busy: worth asking again for another file.
+    pub busy: bool,
+    pub message: String,
+}
+
+fn fail(message: impl Into<String>) -> FetchError {
+    FetchError { busy: false, message: message.into() }
+}
+
+/// One sync's friends: who has what, open connections, what came from them.
+pub struct SeedSession {
+    ep: iroh::Endpoint,
+    friends: Vec<SeedInfo>,
+    conns: Mutex<HashMap<String, iroh::endpoint::Connection>>,
+    planner: std::sync::Mutex<Planner>,
+    last_have: std::sync::Mutex<Option<std::time::Instant>>,
+    pub from_friends: std::sync::atomic::AtomicU64,
+}
+
+impl SeedSession {
+    /// None unless we're a friend in a Party-mode room with other seeds.
+    pub async fn start(state: &Arc<Mutex<AppState>>) -> Option<Arc<SeedSession>> {
+        let st = state.lock().await;
+        let ours = our_seed(&st)?;
+        let ep = st.seed_ep.clone()?;
+        let friends: Vec<SeedInfo> = st.room_view.members.iter().filter_map(|m| m.seed.clone()).filter(|s| s.node != ours.node).collect();
+        (!friends.is_empty()).then(|| {
+            Arc::new(SeedSession {
+                ep,
+                friends,
+                conns: Mutex::new(HashMap::new()),
+                planner: std::sync::Mutex::new(Planner::default()),
+                last_have: std::sync::Mutex::new(None),
+                from_friends: std::sync::atomic::AtomicU64::new(0),
+            })
+        })
+    }
+
+    fn planner(&self) -> std::sync::MutexGuard<'_, Planner> {
+        self.planner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    async fn connection(&self, friend: &SeedInfo) -> Result<iroh::endpoint::Connection, FetchError> {
+        if let Some(c) = self.conns.lock().await.get(&friend.node) {
+            if c.close_reason().is_none() {
+                return Ok(c.clone());
+            }
+        }
+        let id = crate::crews::parse_node_id(&friend.node).ok_or_else(|| fail("bad node id"))?;
+        let addrs = friend.addrs.iter().filter_map(|a| a.parse().ok()).map(iroh::TransportAddr::Ip);
+        let addr = iroh::EndpointAddr::from_parts(id, addrs);
+        let conn = tokio::time::timeout(CONNECT_WAIT, self.ep.connect(addr, seed::ALPN))
+            .await
+            .map_err(|_| fail("timed out"))?
+            .map_err(|e| fail(e.to_string()))?;
+        if !is_direct(&conn) {
+            conn.close(2u32.into(), b"relay");
+            return Err(fail("relay only"));
+        }
+        self.conns.lock().await.insert(friend.node.clone(), conn.clone());
+        Ok(conn)
+    }
+
+    async fn ask(&self, friend: &SeedInfo, request: Message) -> Result<(PeerStream, Message), FetchError> {
+        let conn = self.connection(friend).await?;
+        let (send, recv) = tokio::time::timeout(REPLY_WAIT, conn.open_bi()).await.map_err(|_| fail("timed out")).and_then(|r| r.map_err(|e| fail(e.to_string())))?;
+        let mut s = PeerStream::iroh(conn, send, recv);
+        protocol::send_message(&mut s, &request).await.map_err(fail)?;
+        let reply = protocol::try_recv_message(&mut s, REPLY_WAIT).await.map_err(fail)?.ok_or_else(|| fail("no answer"))?;
+        Ok((s, reply))
+    }
+
+    /// Whether `refresh_have` would ask now (building its list costs a pass
+    /// over the plan, so the sync checks first).
+    pub fn have_due(&self) -> bool {
+        self.last_have.lock().unwrap_or_else(|e| e.into_inner()).is_none_or(|t| t.elapsed() >= HAVE_REFRESH)
+    }
+
+    /// Every few seconds, ask each friend which of `remaining` (hashes) it
+    /// has. A friend that can't be reached is left out for this sync.
+    pub async fn refresh_have(self: &Arc<Self>, remaining: &[String]) {
+        {
+            let mut last = self.last_have.lock().unwrap_or_else(|e| e.into_inner());
+            if last.is_some_and(|t| t.elapsed() < HAVE_REFRESH) {
+                return;
+            }
+            *last = Some(std::time::Instant::now());
+        }
+        let prefixes: Vec<u64> = remaining.iter().filter_map(|h| seed::prefix(h)).take(seed::MAX_HAVE_QUERY).collect();
+        if prefixes.is_empty() {
+            return;
+        }
+        let encoded = seed::encode_prefixes(&prefixes);
+        let mut asks = tokio::task::JoinSet::new();
+        for f in self.friends.clone() {
+            let (me, request) = (self.clone(), Message::SeedHaveRequest { prefixes: encoded.clone() });
+            asks.spawn(async move {
+                let result = me.ask(&f, request).await;
+                (f, result)
+            });
+        }
+        while let Some(Ok((friend, result))) = asks.join_next().await {
+            let friend = &friend;
+            match result {
+                Ok((_, Message::SeedHave { bits })) => match seed::decode_bits(&bits, prefixes.len()) {
+                    Some(bits) => {
+                        let have = prefixes.iter().zip(bits).filter(|(_, b)| *b).map(|(p, _)| *p).collect();
+                        self.planner().set_have(&friend.node, have);
+                    }
+                    None => self.planner().drop_friend(&friend.node),
+                },
+                Ok(_) | Err(_) => self.planner().drop_friend(&friend.node),
+            }
+        }
+    }
+
+    /// The friend to ask for `hash`, if any.
+    pub fn pick(&self, hash: &str) -> Option<String> {
+        self.planner().pick(seed::prefix(hash)?)
+    }
+
+    /// Get `hash` from `node` into `tmp_path`, checked like any download.
+    pub async fn fetch(&self, node: &str, hash: &str, size: u64, tmp_path: &std::path::Path, label: &str) -> Result<(), FetchError> {
+        let file = seed::prefix(hash).unwrap_or(0);
+        let result = self.fetch_inner(node, hash, size, tmp_path, label).await;
+        match &result {
+            Ok(()) => {
+                self.planner().served(node);
+                self.from_friends.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+            }
+            Err(e) => {
+                let _ = tokio::fs::remove_file(tmp_path).await;
+                self.planner().failed(node, file, e.busy);
+            }
+        }
+        result
+    }
+
+    async fn fetch_inner(&self, node: &str, hash: &str, size: u64, tmp_path: &std::path::Path, label: &str) -> Result<(), FetchError> {
+        let friend = self.friends.iter().find(|f| f.node == node).ok_or_else(|| fail("not a friend"))?.clone();
+        let (mut s, reply) = self.ask(&friend, Message::SeedFileRequest { hash: hash.to_string(), size }).await?;
+        match reply {
+            Message::FileHeader { size: got, hash: h, .. } if got == size && h == hash => {}
+            Message::Error { message } => return Err(FetchError { busy: message == "busy", message }),
+            _ => return Err(fail("unexpected answer")),
+        }
+        crate::network::transfer::receive_file_body(&mut s, tmp_path, size, hash, label).await.map_err(|(e, _)| fail(e))
+    }
+}
+
+/// Tests: serve friends from `ep` like the app's accept loop does.
+#[cfg(test)]
+pub fn spawn_accept_loop(ep: iroh::Endpoint, state: Arc<Mutex<AppState>>) {
+    tokio::spawn(async move {
+        while let Some(incoming) = ep.accept().await {
+            let state = state.clone();
+            tokio::spawn(async move {
+                if let Ok(conn) = incoming.await {
+                    if conn.alpn() == seed::ALPN {
+                        serve(conn, state).await;
+                    }
+                }
+            });
+        }
+    });
+}

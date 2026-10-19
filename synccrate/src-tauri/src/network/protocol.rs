@@ -150,6 +150,9 @@ pub enum Message {
     RoomSync {
         #[serde(default)]
         progress: crate::room::RoomProgress,
+        /// Party mode: where friends can get files from us.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seed: Option<crate::seed::SeedInfo>,
     },
     /// Host → client, only as the reply to `RoomSync`.
     RoomStatus {
@@ -164,6 +167,14 @@ pub enum Message {
     /// Client → host (feature `tray_cc`): which CC ids the host's shared
     /// Sims 4 packages hold, to tell a friend what a Tray item is missing.
     CcIndexRequest,
+    /// Friend → friend (`seed::ALPN`): which of these files (`seed::prefix`)
+    /// do you have?
+    SeedHaveRequest { prefixes: String },
+    /// One bit per asked file (`seed::encode_bits`).
+    SeedHave { bits: String },
+    /// Friend → friend: send the file with this content. Answered like a
+    /// host's `FileRequest` (`FileHeader`, chunks, `FileComplete`) or `Error`.
+    SeedFileRequest { hash: String, size: u64 },
     /// Host → client, only as the reply to `CcIndexRequest`.
     CcIndexResponse {
         #[serde(default)]

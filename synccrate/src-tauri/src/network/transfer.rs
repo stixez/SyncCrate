@@ -995,8 +995,8 @@ async fn handle_client(
             Message::Ping => {
                 // Keepalive — no-op, resets the idle timeout
             }
-            Message::RoomSync { progress } => {
-                let reply = crate::network::room_net::host_sync(&state, &app, &peer_id, progress).await;
+            Message::RoomSync { progress, seed } => {
+                let reply = crate::network::room_net::host_sync(&state, &app, &peer_id, progress, seed).await;
                 let mut s = stream.lock().await;
                 protocol::send_message(&mut *s, &reply).await?;
             }
@@ -1472,6 +1472,7 @@ pub(crate) async fn run_client_session(
         app_state.room_view = Default::default();
         // A new host must not see the last session's "done".
         app_state.room_local = Default::default();
+        app_state.seedable.clear();
         app_state.host_cc_index = None;
         app_state.host_cc_error = None;
         app_state.host_proven = dialled_node.is_some();
@@ -1557,7 +1558,8 @@ async fn client_message_loop(
         let mut room_req = if room {
             let st = state.lock().await;
             let (progress, version) = st.room_local.clone();
-            (last_room.elapsed() >= crate::room::POLL || version != room_sent).then_some((progress, version))
+            let seed = crate::network::seed_net::our_seed(&st);
+            (last_room.elapsed() >= crate::room::POLL || version != room_sent).then_some((progress, seed, version))
         } else {
             None
         };
@@ -1600,10 +1602,10 @@ async fn client_message_loop(
                     None => None,
                 };
                 let room_early = match room_req.take().filter(|_| offer_early.is_none() && handoff_early.is_none()) {
-                    Some((progress, version)) => {
+                    Some((progress, seed, version)) => {
                         last_room = std::time::Instant::now();
                         let wait = poll_reply_wait(&s);
-                        match crate::network::room_net::round_trip(&mut s, progress, wait).await {
+                        match crate::network::room_net::round_trip(&mut s, progress, seed, wait).await {
                             Ok((status, pending)) => {
                                 room_sent = version;
                                 room_reply = status;
@@ -2245,6 +2247,8 @@ pub struct ReceiveRequest<'a> {
     /// could fill the disk with files the plan showed as tiny.
     pub expected_size: Option<u64>,
     pub policy: ReplacePolicy,
+    /// Party mode: the friend to ask first (`seed_net::SeedSession`).
+    pub seed: Option<(&'a crate::network::seed_net::SeedSession, &'a str)>,
     /// The host's modified time (unix seconds), given to the written file.
     /// Games that order mods by file date (Oblivion, New Vegas, Morrowind
     /// plugins) got a reshuffled load order when every synced file was dated
@@ -2435,6 +2439,50 @@ pub async fn receive_file(
         ),
     );
 
+    // Party mode: a friend first, if one has it (the same checks apply:
+    // size and hash against the host's list, then the same rename below).
+    let mut from_friend = false;
+    if let (Some((session, node)), Some(size)) = (req.seed, req.expected_size) {
+        if !req.expected_hash.is_empty() {
+            match session.fetch(node, req.expected_hash, size, &tmp_path, req.remote_path).await {
+                Ok(()) => from_friend = true,
+                Err(e) => log::info!("Party mode: {} from a friend failed ({}); getting it from the host", req.remote_path, e.message),
+            }
+        }
+    }
+    if !from_friend {
+        fetch_from_host(state, &connection, peer_id, &req, &tmp_path).await?;
+    }
+
+    // The user (or the game) may have touched the destination during the download.
+    let unchanged = {
+        let d = dest_path.clone();
+        tokio::task::spawn_blocking(move || destination_unchanged(&d, existing.as_ref()))
+            .await
+            .unwrap_or(false)
+    };
+    if !unchanged {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(match req.policy {
+            ReplacePolicy::MustNotExist => LOCAL_COPY_DIFFERS.to_string(),
+            ReplacePolicy::ReplaceIfHash(_) => LOCAL_CHANGED.to_string(),
+        });
+    }
+
+    // Rename temp file to final destination
+    crate::utils::make_replaceable(&dest_path);
+    if let Err(e) = tokio::fs::rename(&tmp_path, &dest_path).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(e.to_string());
+    }
+    let (d, secs) = (dest_path.clone(), req.modified_secs);
+    let _ = tokio::task::spawn_blocking(move || keep_host_date(&d, secs)).await;
+    Ok(true)
+}
+
+/// The download from the host, into `tmp_path` (`receive_file` checks and
+/// renames it). Removes the temp file on any error.
+async fn fetch_from_host(state: &Arc<Mutex<AppState>>, connection: &Arc<Mutex<PeerStream>>, peer_id: &str, req: &ReceiveRequest<'_>, tmp_path: &std::path::Path) -> Result<(), String> {
     // Hold stream lock for the entire file transfer to prevent message interleaving
     let mut s = lock_stream(&connection, state, peer_id, true).await?;
 
@@ -2519,32 +2567,7 @@ pub async fn receive_file(
         let _ = tokio::fs::remove_file(&tmp_path).await;
         return Err(e);
     }
-    drop(s);
-
-    // The user (or the game) may have touched the destination during the download.
-    let unchanged = {
-        let d = dest_path.clone();
-        tokio::task::spawn_blocking(move || destination_unchanged(&d, existing.as_ref()))
-            .await
-            .unwrap_or(false)
-    };
-    if !unchanged {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        return Err(match req.policy {
-            ReplacePolicy::MustNotExist => LOCAL_COPY_DIFFERS.to_string(),
-            ReplacePolicy::ReplaceIfHash(_) => LOCAL_CHANGED.to_string(),
-        });
-    }
-
-    // Rename temp file to final destination
-    crate::utils::make_replaceable(&dest_path);
-    if let Err(e) = tokio::fs::rename(&tmp_path, &dest_path).await {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        return Err(e.to_string());
-    }
-    let (d, secs) = (dest_path.clone(), req.modified_secs);
-    let _ = tokio::task::spawn_blocking(move || keep_host_date(&d, secs)).await;
-    Ok(true)
+    Ok(())
 }
 
 /// Receive chunks into `tmp_path` and verify size + hash.

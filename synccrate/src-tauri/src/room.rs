@@ -79,11 +79,15 @@ pub struct RoomMember {
     /// Bytes per second, as the host measured it.
     #[serde(default)]
     pub speed: u64,
+    /// Party mode: where friends can get files from this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<crate::seed::SeedInfo>,
 }
 
 #[derive(Debug, Clone, Default)]
 struct Entry {
     progress: RoomProgress,
+    seed: Option<crate::seed::SeedInfo>,
     /// Last report.
     at_ms: u64,
     /// Where the current speed measurement started (bytes, time).
@@ -130,14 +134,16 @@ impl HostRoom {
     /// True if the room changed. Reports closer together than
     /// `MIN_REPORT_MS` are dropped (unless the phase changed): a friend
     /// sending them in a loop must not keep the host busy.
-    pub fn update(&mut self, peer: &str, progress: RoomProgress, now_ms: u64) -> bool {
+    pub fn update(&mut self, peer: &str, progress: RoomProgress, seed: Option<crate::seed::SeedInfo>, now_ms: u64) -> bool {
         let progress = progress.clamped();
+        let seed = seed.and_then(|s| s.cleaned());
         let fresh = !self.entries.contains_key(peer);
         let e = self.entries.entry(peer.to_string()).or_default();
-        if !fresh && now_ms.saturating_sub(e.at_ms) < MIN_REPORT_MS && progress.phase == e.progress.phase {
+        if !fresh && now_ms.saturating_sub(e.at_ms) < MIN_REPORT_MS && progress.phase == e.progress.phase && seed == e.seed {
             return false;
         }
-        let before = (e.progress.clone(), e.speed);
+        let before = (e.progress.clone(), e.speed, e.seed.clone());
+        e.seed = seed;
         // A new sync starts from zero again: no speed from the old one's bytes.
         let restarted = progress.bytes_done < e.progress.bytes_done || progress.bytes_total != e.progress.bytes_total;
         if fresh || restarted || progress.phase != Phase::Syncing {
@@ -155,7 +161,7 @@ impl HostRoom {
         }
         e.progress = progress;
         e.at_ms = now_ms;
-        fresh || before != (e.progress.clone(), e.speed)
+        fresh || before != (e.progress.clone(), e.speed, e.seed.clone())
     }
 
     pub fn len(&self) -> usize {
@@ -173,7 +179,7 @@ impl HostRoom {
     /// friend right now (bytes into the current file, speed, when): a friend
     /// can only report between files, so during one big file this is what
     /// keeps their line moving.
-    pub fn snapshot(&self, peers: &[(String, String)], sending: &HashMap<String, Sending>, now_ms: u64) -> Vec<RoomMember> {
+    pub fn snapshot(&self, peers: &[(String, String)], sending: &HashMap<String, Sending>, party: bool, now_ms: u64) -> Vec<RoomMember> {
         peers
             .iter()
             .take(MAX_PARTY_PEERS)
@@ -189,7 +195,10 @@ impl HostRoom {
                         speed = s.speed;
                     }
                 }
-                RoomMember { id: id.clone(), name: name.clone(), progress, speed }
+                // Seeds only in Party mode: switching it off stops friends
+                // asking each other on their next poll.
+                let seed = if party { e.and_then(|e| e.seed.clone()) } else { None };
+                RoomMember { id: id.clone(), name: name.clone(), progress, speed, seed }
             })
             .collect()
     }
@@ -238,6 +247,7 @@ pub fn clean_members(members: Vec<RoomMember>) -> Vec<RoomMember> {
             name: crate::chat::clean_name(&m.name),
             progress: m.progress.map(RoomProgress::clamped),
             speed: m.speed,
+            seed: m.seed.and_then(|s| s.cleaned()),
         })
         .collect()
 }
@@ -259,58 +269,58 @@ mod tests {
     #[test]
     fn speed_is_measured_by_the_host_and_resets_on_a_new_sync() {
         let mut room = HostRoom::default();
-        room.update("a", syncing(0, 10_000_000), 1_000);
-        room.update("a", syncing(2_000_000, 10_000_000), 2_000);
-        let speed = |room: &HostRoom, now| room.snapshot(&[("a".into(), "Ann".into())], &HashMap::new(), now)[0].speed;
+        room.update("a", syncing(0, 10_000_000), None, 1_000);
+        room.update("a", syncing(2_000_000, 10_000_000), None, 2_000);
+        let speed = |room: &HostRoom, now| room.snapshot(&[("a".into(), "Ann".into())], &HashMap::new(), true, now)[0].speed;
         assert_eq!(speed(&room, 2_000), 2_000_000);
-        room.update("a", syncing(4_000_000, 10_000_000), 3_000);
+        room.update("a", syncing(4_000_000, 10_000_000), None, 3_000);
         assert_eq!(speed(&room, 3_000), 2_000_000, "smoothed");
         assert_eq!(speed(&room, 3_000 + STALE_MS + 1), 0, "no recent report, no speed");
 
-        room.update("a", syncing(0, 5_000), 4_000);
+        room.update("a", syncing(0, 5_000), None, 4_000);
         assert_eq!(speed(&room, 4_000), 0, "a new sync starts over");
-        room.update("a", RoomProgress { phase: Phase::Done, ..syncing(5_000, 5_000) }, 5_000);
+        room.update("a", RoomProgress { phase: Phase::Done, ..syncing(5_000, 5_000) }, None, 5_000);
         assert_eq!(speed(&room, 5_000), 0);
     }
 
     #[test]
     fn reports_in_a_tight_loop_are_dropped_but_a_phase_change_never_is() {
         let mut room = HostRoom::default();
-        assert!(room.update("a", syncing(0, 1_000_000), 1_000));
-        assert!(!room.update("a", syncing(500_000, 1_000_000), 1_010), "10 ms later: dropped");
-        let m = &room.snapshot(&[("a".into(), "Ann".into())], &HashMap::new(), 1_010)[0];
+        assert!(room.update("a", syncing(0, 1_000_000), None, 1_000));
+        assert!(!room.update("a", syncing(500_000, 1_000_000), None, 1_010), "10 ms later: dropped");
+        let m = &room.snapshot(&[("a".into(), "Ann".into())], &HashMap::new(), true, 1_010)[0];
         assert_eq!((m.progress.as_ref().unwrap().bytes_done, m.speed), (0, 0));
         let done = RoomProgress { phase: Phase::Done, ..syncing(1_000_000, 1_000_000) };
-        assert!(room.update("a", done.clone(), 1_020), "the end of a sync always lands");
-        assert!(!room.update("a", done, 2_000), "nothing changed: no event");
+        assert!(room.update("a", done.clone(), None, 1_020), "the end of a sync always lands");
+        assert!(!room.update("a", done, None, 2_000), "nothing changed: no event");
     }
 
     #[test]
     fn the_hosts_own_sending_keeps_a_big_file_live() {
         let mut room = HostRoom::default();
-        room.update("a", syncing(1_000, 10_000_000), 1_000);
+        room.update("a", syncing(1_000, 10_000_000), None, 1_000);
         let mut s = Sending::default();
         s.note(0, 0, 1_000);
         s.note(2_000_000, 2_000_000, 2_000);
         let sending = HashMap::from([("a".to_string(), s)]);
         let peers = [("a".to_string(), "Ann".to_string())];
-        let m = &room.snapshot(&peers, &sending, 2_000)[0];
+        let m = &room.snapshot(&peers, &sending, true, 2_000)[0];
         assert_eq!(m.progress.as_ref().unwrap().bytes_done, 2_001_000, "report + bytes into the current file");
         assert_eq!(m.speed, 2_000_000);
-        let later = &room.snapshot(&peers, &sending, 2_000 + STALE_MS + 1)[0];
+        let later = &room.snapshot(&peers, &sending, true, 2_000 + STALE_MS + 1)[0];
         assert_eq!((later.progress.as_ref().unwrap().bytes_done, later.speed), (1_000, 0), "nothing sent lately: the report alone");
-        room.update("a", RoomProgress { phase: Phase::Done, ..syncing(10_000_000, 10_000_000) }, 2_100);
-        assert_eq!(room.snapshot(&peers, &sending, 2_100)[0].progress.as_ref().unwrap().bytes_done, 10_000_000, "never past the total");
+        room.update("a", RoomProgress { phase: Phase::Done, ..syncing(10_000_000, 10_000_000) }, None, 2_100);
+        assert_eq!(room.snapshot(&peers, &sending, true, 2_100)[0].progress.as_ref().unwrap().bytes_done, 10_000_000, "never past the total");
     }
 
     #[test]
     fn snapshot_lists_everyone_connected_in_order_and_forgets_who_left() {
         let mut room = HostRoom::default();
-        room.update("b", syncing(1, 2), 1_000);
-        room.update("gone", syncing(1, 2), 1_000);
+        room.update("b", syncing(1, 2), None, 1_000);
+        room.update("gone", syncing(1, 2), None, 1_000);
         room.retain(&["b"].into_iter().collect());
         let peers = vec![("a".to_string(), "Ann".to_string()), ("b".to_string(), "Bo".to_string())];
-        let snap = room.snapshot(&peers, &HashMap::new(), 1_000);
+        let snap = room.snapshot(&peers, &HashMap::new(), true, 1_000);
         assert_eq!(snap.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["Ann", "Bo"]);
         assert!(snap[0].progress.is_none(), "no report yet (or an older version)");
         assert!(snap[1].progress.is_some());
@@ -328,12 +338,25 @@ mod tests {
     #[test]
     fn a_room_from_the_host_is_capped_and_cleaned() {
         let many: Vec<RoomMember> = (0..40)
-            .map(|i| RoomMember { id: "x".repeat(500), name: format!("Friend\n{i}"), progress: Some(RoomProgress { files_done: 9, files_total: 1, ..Default::default() }), speed: 1 })
+            .map(|i| RoomMember { id: "x".repeat(500), name: format!("Friend\n{i}"), progress: Some(RoomProgress { files_done: 9, files_total: 1, ..Default::default() }), speed: 1, seed: Some(crate::seed::SeedInfo { node: "bad".into(), addrs: vec!["10.0.0.1:1".into()] }) })
             .collect();
         let clean = clean_members(many);
         assert_eq!(clean.len(), MAX_PARTY_PEERS);
         assert_eq!(clean[0].id.len(), 64);
         assert!(!clean[0].name.contains('\n'));
         assert_eq!(clean[0].progress.as_ref().unwrap().files_done, 1);
+        assert_eq!(clean[0].seed, None, "a bad seed is dropped");
+    }
+
+    #[test]
+    fn seeds_are_shared_only_in_party_mode_and_cleaned() {
+        const NODE: &str = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6";
+        let mut room = HostRoom::default();
+        let seed = crate::seed::SeedInfo { node: NODE.into(), addrs: vec!["8.8.8.8:1".into(), "192.168.0.5:4000".into()] };
+        room.update("a", syncing(0, 1), Some(seed), 1_000);
+        let peers = [("a".to_string(), "Ann".to_string())];
+        let on = &room.snapshot(&peers, &HashMap::new(), true, 1_000)[0];
+        assert_eq!(on.seed.as_ref().unwrap().addrs, ["192.168.0.5:4000"]);
+        assert_eq!(room.snapshot(&peers, &HashMap::new(), false, 1_000)[0].seed, None);
     }
 }

@@ -50,9 +50,11 @@ export const GUIDE: GuideGroup[] = [
           "The host clicks **Start Hosting**.",
           "Friends click **Scan for Hosts** and pick the host. SyncCrate tries every address the host has.",
           "Host not showing up? Paste the join code instead, or use **Connect by IP**.",
+          "**Party mode** (on by default, the switch in the host's **Who's connected** panel): friends who already have a file pass it on to the others, so the host isn't the only one sending, and up to 16 friends can join. Every file is still checked against the host's copy.",
+          "**Who's connected** shows everyone in the room and how far their sync is, on the host's PC and on every friend's.",
         ],
-        tip: "Run the host on wired Ethernet, click **Fix Windows Firewall** on the host before people arrive, and let friends sync in waves: everyone shares the host's upload.",
-        keywords: "lan party local wifi ethernet discovery",
+        tip: "Run the host on wired Ethernet and click **Fix Windows Firewall** on the host before people arrive. With Party mode on, everyone can sync at once.",
+        keywords: "lan party local wifi ethernet discovery room party mode progress swarm",
         go: { label: "Open the Dashboard", page: "dashboard" },
       },
       {

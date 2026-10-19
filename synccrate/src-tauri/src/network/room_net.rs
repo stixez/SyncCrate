@@ -59,11 +59,11 @@ pub fn host_view(st: &AppState) -> RoomView {
     peers.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then_with(|| a.0.cmp(&b.0)));
     let connected: std::collections::HashSet<&str> = st.connections.keys().map(String::as_str).collect();
     let sending = sending_for(&connected);
-    RoomView { available: true, party: room::party_mode(), you: String::new(), members: st.room.snapshot(&peers, &sending, now_ms()) }
+    RoomView { available: true, party: room::party_mode(), you: String::new(), members: st.room.snapshot(&peers, &sending, room::party_mode(), now_ms()) }
 }
 
 /// Host side of `RoomSync`. Its panel only hears when the room changed.
-pub async fn host_sync(state: &Arc<Mutex<AppState>>, app: &Events, peer_id: &str, progress: RoomProgress) -> Message {
+pub async fn host_sync(state: &Arc<Mutex<AppState>>, app: &Events, peer_id: &str, progress: RoomProgress, seed: Option<crate::seed::SeedInfo>) -> Message {
     let mut st = state.lock().await;
     let st = &mut *st;
     let connected: std::collections::HashSet<&str> = st.connections.keys().map(String::as_str).collect();
@@ -71,7 +71,7 @@ pub async fn host_sync(state: &Arc<Mutex<AppState>>, app: &Events, peer_id: &str
     st.room.retain(&connected);
     let mut changed = st.room.len() != before;
     if connected.contains(peer_id) {
-        changed |= st.room.update(peer_id, progress, now_ms());
+        changed |= st.room.update(peer_id, progress, seed, now_ms());
     }
     let view = host_view(st);
     if changed {
@@ -83,8 +83,8 @@ pub async fn host_sync(state: &Arc<Mutex<AppState>>, app: &Events, peer_id: &str
 /// Send our progress and read the room. Runs with the stream lock held;
 /// the host answers at once. `Ok(Some(m))` hands back a message the caller
 /// must act on (a Disconnect, game info).
-pub async fn round_trip(s: &mut PeerStream, progress: RoomProgress, wait: std::time::Duration) -> Result<(Option<(bool, String, Vec<RoomMember>)>, Option<Message>), String> {
-    protocol::send_message(s, &Message::RoomSync { progress }).await?;
+pub async fn round_trip(s: &mut PeerStream, progress: RoomProgress, seed: Option<crate::seed::SeedInfo>, wait: std::time::Duration) -> Result<(Option<(bool, String, Vec<RoomMember>)>, Option<Message>), String> {
+    protocol::send_message(s, &Message::RoomSync { progress, seed }).await?;
     loop {
         let Some(msg) = protocol::try_recv_message(s, wait).await? else {
             // A late answer is skipped by whoever reads next (`request_file`
@@ -104,11 +104,18 @@ pub async fn round_trip(s: &mut PeerStream, progress: RoomProgress, wait: std::t
 pub async fn apply(state: &Arc<Mutex<AppState>>, app: &Events, status: (bool, String, Vec<RoomMember>)) {
     let (party, you, members) = status;
     let view = RoomView { available: true, party, you: you.chars().take(64).collect(), members: room::clean_members(members) };
+    let party = view.party;
     let mut st = state.lock().await;
+    let needs_endpoint = party && st.seed_ep.is_none();
     if st.room_view != view {
         st.room_view = view;
         drop(st);
         let _ = app.emit("room-updated", serde_json::json!({}));
+    } else {
+        drop(st);
+    }
+    if needs_endpoint {
+        crate::network::seed_net::ensure_endpoint(state, app).await;
     }
 }
 
@@ -137,12 +144,15 @@ pub async fn sync_poll(state: &Arc<Mutex<AppState>>, app: &Events, peer_id: &str
         c.stream.clone()
     };
     // Read before taking the stream: AppState is never taken under it.
-    let progress = state.lock().await.room_local.0.clone();
+    let (progress, seed) = {
+        let st = state.lock().await;
+        (st.room_local.0.clone(), crate::network::seed_net::our_seed(&st))
+    };
     let Ok(mut s) = crate::network::transfer::lock_stream(&stream, state, peer_id, true).await else { return };
     // Short: a sync waits on this. The host answers at once, so a 1 s wait
     // only runs out on a stalled link, and then Cancel and Leave aren't kept
     // waiting either; a late answer is skipped by the next reader.
-    match round_trip(&mut s, progress, std::time::Duration::from_secs(1)).await {
+    match round_trip(&mut s, progress, seed, std::time::Duration::from_secs(1)).await {
         Ok((status, pending)) => {
             drop(s);
             if let Some(status) = status {

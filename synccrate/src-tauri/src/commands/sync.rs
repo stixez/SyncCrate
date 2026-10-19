@@ -743,13 +743,28 @@ async fn run_sync(
     let mut files_received = 0u64;
     let started = std::time::Instant::now();
     let state_arc = state.clone();
+    // Party mode: friends who already have a file pass it on
+    // (`network::seed_net`). Downloads go in a shuffled order then, so
+    // friends start on different files and can swap them.
+    let seeds = if plan.actions.iter().any(|a| matches!(a, SyncAction::ReceiveFromRemote(_))) {
+        crate::network::seed_net::SeedSession::start(state).await
+    } else {
+        None
+    };
+    let shuffled: Option<Vec<SyncAction>> = seeds.as_ref().map(|_| {
+        let mut actions = plan.actions.clone();
+        crate::seed::shuffle_receives(&mut actions, rand::random::<u64>());
+        actions
+    });
+    let actions: &[SyncAction] = shuffled.as_deref().unwrap_or(&plan.actions);
+    let from_friends = || seeds.as_ref().map_or(0, |s| s.from_friends.load(std::sync::atomic::Ordering::Relaxed));
     let room_progress = |phase, files_done, bytes_done| crate::room::RoomProgress {
         phase,
         files_done,
         files_total: total_files,
         bytes_done,
         bytes_total: plan.total_bytes,
-        from_friends: 0,
+        from_friends: from_friends(),
     };
     crate::network::room_net::set_local(&mut *state.lock().await, room_progress(crate::room::Phase::Syncing, 0, 0));
     let mut last_room_poll: Option<std::time::Instant> = None;
@@ -793,7 +808,7 @@ async fn run_sync(
     let mut undo_replaced: Vec<RecordedFile> = Vec::new();
     let mut undo_deleted: Vec<String> = Vec::new();
 
-    for action in &plan.actions {
+    for (index, action) in actions.iter().enumerate() {
         if CANCEL_SYNC.swap(false, std::sync::atomic::Ordering::SeqCst) {
             cancelled = true;
             break;
@@ -830,6 +845,22 @@ async fn run_sync(
                 // condition `receive_target` used to choose it (replace vs.
                 // new), kept here for the undo record.
                 let is_replace = plan.use_theirs.contains_key(&file_info.relative_path);
+                let friend = match &seeds {
+                    Some(session) => {
+                        if session.have_due() {
+                            let remaining: Vec<String> = actions[index..]
+                                .iter()
+                                .filter_map(|a| match a {
+                                    SyncAction::ReceiveFromRemote(f) if !f.hash.is_empty() && !excluded.contains(f.relative_path.as_str()) => Some(f.hash.clone()),
+                                    _ => None,
+                                })
+                                .collect();
+                            session.refresh_have(&remaining).await;
+                        }
+                        session.pick(&file_info.hash).map(|node| (session.as_ref(), node))
+                    }
+                    None => None,
+                };
                 let result = transfer::receive_file(
                     &state_arc,
                     peer_id,
@@ -841,9 +872,15 @@ async fn run_sync(
                         expected_size: Some(file_info.size),
                         policy,
                         modified_secs: Some(file_info.modified),
+                        seed: friend.as_ref().map(|(s, node)| (*s, node.as_str())),
                     },
                 )
                 .await;
+                // Friends in a Party-mode room can get it from us now, before
+                // a rescan has its hash.
+                if seeds.is_some() && result.is_ok() && !file_info.hash.is_empty() {
+                    state.lock().await.seedable.insert(file_info.hash.clone(), local_path.clone());
+                }
                 match result {
                     // Already there with the right content: nothing was
                     // written, so it isn't this sync's to undo (recording it

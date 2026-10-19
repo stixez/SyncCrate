@@ -153,7 +153,7 @@ async fn a_late_room_answer_is_skipped_by_the_next_download_tcp() {
     let stream = ann.lock().await.connections.get(&peer).unwrap().stream.clone();
     {
         let mut s = stream.lock().await;
-        protocol::send_message(&mut *s, &Message::RoomSync { progress: Default::default() }).await.unwrap();
+        protocol::send_message(&mut *s, &Message::RoomSync { progress: Default::default(), seed: None }).await.unwrap();
     }
     run_sync_now(&ann).await.expect("the stale RoomStatus is skipped, not read as a file");
     assert_eq!(read_file(&dir, "Mods/a.package"), b"AAAA");

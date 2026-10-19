@@ -17,6 +17,7 @@ mod offers;
 mod packs;
 mod registry;
 mod room;
+mod seed;
 mod state;
 mod sync;
 mod utils;
@@ -49,6 +50,8 @@ mod source_links_e2e_tests;
 mod tray_cc_e2e_tests;
 #[cfg(test)]
 mod room_e2e_tests;
+#[cfg(test)]
+mod seed_e2e_tests;
 
 use state::AppState;
 use std::sync::Arc;

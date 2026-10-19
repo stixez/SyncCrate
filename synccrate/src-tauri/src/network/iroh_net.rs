@@ -102,7 +102,7 @@ pub async fn endpoint(state: &Arc<Mutex<AppState>>, app: &Events) -> Result<Endp
                 .build();
             let ep = Endpoint::builder(presets::N0)
                 .secret_key(secret_key())
-                .alpns(vec![ALPN.to_vec()])
+                .alpns(vec![ALPN.to_vec(), crate::seed::ALPN.to_vec()])
                 .transport_config(transport)
                 .bind()
                 .await
@@ -122,9 +122,13 @@ async fn accept_loop(ep: Endpoint, state: Arc<Mutex<AppState>>, app: Events) {
         let state = state.clone();
         let app = app.clone();
         tokio::spawn(async move {
-            let hosting = state.lock().await.session_type == SessionType::Host;
-            if !hosting {
-                // Not hosting: refuse without completing the handshake.
+            let (hosting, party) = {
+                let st = state.lock().await;
+                (st.session_type == SessionType::Host, st.session_type == SessionType::Client && st.room_view.party)
+            };
+            if !hosting && !party {
+                // Neither hosting nor a friend in a Party-mode room: refuse
+                // without completing the handshake.
                 drop(incoming);
                 return;
             }
@@ -143,6 +147,14 @@ async fn accept_loop(ep: Endpoint, state: Arc<Mutex<AppState>>, app: Events) {
                 }
             };
             let remote = conn.remote_id();
+            if conn.alpn() == crate::seed::ALPN {
+                drop(slot);
+                crate::network::seed_net::serve(conn, state).await;
+                return;
+            }
+            if !hosting {
+                return;
+            }
             // The client opens one bidirectional stream and speaks first (Hello).
             // Real clients open their stream right away; 30 s let idle
             // connections (node ids are free to make) hold handshake slots.

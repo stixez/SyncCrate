@@ -437,6 +437,15 @@ pub struct AppState {
     pub room_available: bool,
     /// Client: the room as the host last sent it.
     pub room_view: crate::room::RoomView,
+    /// Party mode: the iroh endpoint friends reach us on (the app's own, or
+    /// a test's) and its LAN addresses (`network::seed_net`).
+    pub seed_ep: Option<iroh::Endpoint>,
+    pub seed_addrs: Vec<String>,
+    /// Party mode: files received this session (hash, path), servable to
+    /// friends before the next rescan has their hashes.
+    pub seedable: HashMap<String, String>,
+    /// Party mode: uploads to friends running at once (`seed::MAX_UPLOADS`).
+    pub seed_uploads: Arc<tokio::sync::Semaphore>,
     /// Client: our own progress for the room, and a change counter
     /// (`network::room_net::set_local`).
     pub room_local: (crate::room::RoomProgress, u64),
@@ -573,6 +582,10 @@ impl Default for AppState {
             room_available: false,
             room_view: Default::default(),
             room_local: Default::default(),
+            seed_ep: None,
+            seed_addrs: Vec::new(),
+            seedable: HashMap::new(),
+            seed_uploads: Arc::new(tokio::sync::Semaphore::new(crate::seed::MAX_UPLOADS)),
             tray_cc_available: false,
             host_cc_index: None,
             host_cc_error: None,

@@ -1,0 +1,269 @@
+//! End-to-end: Party mode stage 2, friends passing files on (`seed_net`).
+//! Real host (TCP), real friends with their own iroh endpoints on loopback
+//! (relays off). Every case ends with the files correct: a friend can only
+//! ever save the host work, never change what arrives.
+
+use crate::network::protocol::{self, Message};
+use crate::state::AppState;
+use crate::testutil::*;
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Mutex;
+
+type Check = Box<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send + Sync>;
+
+async fn until(what: &str, ok: Check) {
+    let done = tokio::time::timeout(Duration::from_secs(20), async {
+        while !ok().await {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(done.is_ok(), "timed out waiting for {what}");
+}
+
+async fn seed_endpoint() -> iroh::Endpoint {
+    use iroh::{endpoint::presets, Endpoint, RelayMode};
+    Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .alpns(vec![crate::seed::ALPN.to_vec()])
+        .bind()
+        .await
+        .expect("bind seed endpoint")
+}
+
+struct Friend {
+    state: Arc<Mutex<AppState>>,
+    dir: std::path::PathBuf,
+    ep: iroh::Endpoint,
+}
+
+async fn host_with(files: &[(String, Vec<u8>)]) -> (Arc<Mutex<AppState>>, u16) {
+    let dir = temp_dir("seed-host");
+    for (p, c) in files {
+        write_file(&dir, p, c);
+    }
+    let host = make_state("sims4", &dir);
+    set_host(&host, "Host").await;
+    crate::commands::files::scan_files_inner(&host, None, true).await.unwrap();
+    let port = start_tcp_host(host.clone()).await;
+    (host, port)
+}
+
+/// A friend with its own seed endpoint, joined and serving.
+async fn friend(port: u16, label: &str, name: &str) -> Friend {
+    let dir = temp_dir(label);
+    let state = make_state("sims4", &dir);
+    let ep = seed_endpoint().await;
+    let port_ep = ep.bound_sockets().iter().find(|a| a.is_ipv4()).unwrap().port();
+    {
+        let mut st = state.lock().await;
+        st.local_display_name = name.to_string();
+        st.seed_ep = Some(ep.clone());
+        st.seed_addrs = vec![format!("127.0.0.1:{port_ep}")];
+    }
+    crate::network::seed_net::spawn_accept_loop(ep.clone(), state.clone());
+    let peer = new_peer_id();
+    mark_pending_client(&state, &peer).await;
+    connect_client_tcp(state.clone(), port, &peer).await.expect("connect");
+    Friend { state, dir, ep }
+}
+
+/// Until every friend's room lists `n` seeds (their own included).
+async fn seeds_known(friends: &[&Friend], n: usize) {
+    for f in friends {
+        let st = f.state.clone();
+        until(
+            "the room to list everyone's seed",
+            Box::new(move || {
+                let st = st.clone();
+                Box::pin(async move { st.lock().await.room_view.members.iter().filter(|m| m.seed.is_some()).count() == n })
+            }),
+        )
+        .await;
+    }
+}
+
+async fn sync(f: &Friend) {
+    compute_plan(&f.state).await.expect("plan");
+    tokio::time::timeout(Duration::from_secs(60), crate::commands::sync::execute_sync_inner(&f.state, null_events(), None))
+        .await
+        .expect("sync timed out")
+        .expect("sync");
+}
+
+fn from_friends(f: &Friend) -> impl std::future::Future<Output = u64> + '_ {
+    async move { f.state.lock().await.room_local.0.from_friends }
+}
+
+fn files(n: usize, size: usize) -> Vec<(String, Vec<u8>)> {
+    (0..n).map(|i| (format!("Mods/p{i:03}.package"), (0..size).map(|b| ((b * 7 + i * 13) % 251) as u8).collect())).collect()
+}
+
+fn assert_files(f: &Friend, files: &[(String, Vec<u8>)]) {
+    for (p, c) in files {
+        assert_eq!(&read_file(&f.dir, p), c, "{p}");
+    }
+    assert!(no_leftover_temp_files(&f.dir));
+}
+
+fn hex_hash(data: &[u8]) -> String {
+    hex::encode(Sha256::digest(data))
+}
+
+#[tokio::test]
+async fn the_second_friend_gets_everything_from_the_first() {
+    let _g = e2e_guard().await;
+    let set = files(40, 30_000);
+    let total: u64 = set.iter().map(|(_, c)| c.len() as u64).sum();
+    let (_host, port) = host_with(&set).await;
+    let ann = friend(port, "seed-ann", "Ann").await;
+    let bo = friend(port, "seed-bo", "Bo").await;
+    seeds_known(&[&ann, &bo], 2).await;
+
+    sync(&ann).await;
+    assert_files(&ann, &set);
+    sync(&bo).await;
+    assert_files(&bo, &set);
+    assert_eq!(from_friends(&bo).await, total, "Ann had every file, so the host sent Bo nothing");
+}
+
+#[tokio::test]
+async fn a_bad_copy_from_a_friend_comes_from_the_host_instead() {
+    let _g = e2e_guard().await;
+    let set = files(6, 20_000);
+    let (_host, port) = host_with(&set).await;
+    let ann = friend(port, "seed-bad-ann", "Ann").await;
+    let bo = friend(port, "seed-bad-bo", "Bo").await;
+    seeds_known(&[&ann, &bo], 2).await;
+    sync(&ann).await;
+    // Same size, other bytes: Ann still claims the host's hash for it.
+    write_file(&ann.dir, &set[0].0, &vec![0xEE; set[0].1.len()]);
+
+    sync(&bo).await;
+    assert_files(&bo, &set);
+    let total: u64 = set.iter().map(|(_, c)| c.len() as u64).sum();
+    assert_eq!(from_friends(&bo).await, total - set[0].1.len() as u64, "the bad one came from the host");
+}
+
+#[tokio::test]
+async fn a_busy_friend_leaves_the_files_to_the_host() {
+    let _g = e2e_guard().await;
+    let set = files(5, 10_000);
+    let (_host, port) = host_with(&set).await;
+    let ann = friend(port, "seed-busy-ann", "Ann").await;
+    let bo = friend(port, "seed-busy-bo", "Bo").await;
+    seeds_known(&[&ann, &bo], 2).await;
+    sync(&ann).await;
+    let uploads = ann.state.lock().await.seed_uploads.clone();
+    let _held = uploads.acquire_many_owned(crate::seed::MAX_UPLOADS as u32).await.unwrap();
+
+    sync(&bo).await;
+    assert_files(&bo, &set);
+    assert_eq!(from_friends(&bo).await, 0);
+}
+
+#[tokio::test]
+async fn a_friend_who_is_gone_leaves_the_files_to_the_host() {
+    let _g = e2e_guard().await;
+    let set = files(5, 10_000);
+    let (_host, port) = host_with(&set).await;
+    let ann = friend(port, "seed-gone-ann", "Ann").await;
+    let bo = friend(port, "seed-gone-bo", "Bo").await;
+    seeds_known(&[&ann, &bo], 2).await;
+    sync(&ann).await;
+    // Still on the roster (the host hasn't noticed), but unreachable.
+    ann.ep.close().await;
+
+    sync(&bo).await;
+    assert_files(&bo, &set);
+    assert_eq!(from_friends(&bo).await, 0);
+}
+
+#[tokio::test]
+async fn party_mode_off_means_no_friend_traffic() {
+    let _g = e2e_guard().await;
+    let was = crate::room::party_mode();
+    crate::room::set_party_mode(false);
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            crate::room::set_party_mode(self.0);
+        }
+    }
+    let _back = Back(was);
+    let set = files(5, 10_000);
+    let (_host, port) = host_with(&set).await;
+    let ann = friend(port, "seed-off-ann", "Ann").await;
+    let bo = friend(port, "seed-off-bo", "Bo").await;
+    let st = bo.state.clone();
+    until(
+        "Bo to see the room",
+        Box::new(move || {
+            let st = st.clone();
+            Box::pin(async move { st.lock().await.room_view.members.len() == 2 })
+        }),
+    )
+    .await;
+    assert!(bo.state.lock().await.room_view.members.iter().all(|m| m.seed.is_none()), "no seeds without Party mode");
+    sync(&ann).await;
+    sync(&bo).await;
+    assert_files(&bo, &set);
+    assert_eq!(from_friends(&bo).await, 0);
+}
+
+/// Open a seed stream to `to` from `from`'s endpoint and ask one thing.
+async fn ask(from: &iroh::Endpoint, to: &Friend, request: Message) -> Result<Message, String> {
+    let st = to.state.lock().await;
+    let id = to.ep.id();
+    let addr = iroh::EndpointAddr::from_parts(id, st.seed_addrs.iter().map(|a| iroh::TransportAddr::Ip(a.parse().unwrap())));
+    drop(st);
+    let conn = from.connect(addr, crate::seed::ALPN).await.map_err(|e| e.to_string())?;
+    let (send, recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
+    let mut s = crate::network::stream::PeerStream::iroh(conn, send, recv);
+    protocol::send_message(&mut s, &request).await?;
+    protocol::try_recv_message(&mut s, Duration::from_secs(5)).await?.ok_or_else(|| "no answer".to_string())
+}
+
+#[tokio::test]
+async fn a_stranger_gets_nothing() {
+    let _g = e2e_guard().await;
+    let set = files(2, 1_000);
+    let (_host, port) = host_with(&set).await;
+    let ann = friend(port, "seed-stranger-ann", "Ann").await;
+    let bo = friend(port, "seed-stranger-bo", "Bo").await;
+    seeds_known(&[&ann, &bo], 2).await;
+    sync(&ann).await;
+
+    let stranger = seed_endpoint().await;
+    let hash = hex_hash(&set[0].1);
+    let got = ask(&stranger, &ann, Message::SeedFileRequest { hash, size: set[0].1.len() as u64 }).await;
+    assert!(!matches!(got, Ok(Message::FileHeader { .. })), "not in the room: {got:?}");
+}
+
+#[tokio::test]
+async fn only_the_hosts_files_are_ever_served() {
+    let _g = e2e_guard().await;
+    let set = files(2, 1_000);
+    let (_host, port) = host_with(&set).await;
+    let ann = friend(port, "seed-private-ann", "Ann").await;
+    let bo = friend(port, "seed-private-bo", "Bo").await;
+    seeds_known(&[&ann, &bo], 2).await;
+    sync(&ann).await;
+    // Ann's own CC, not in the host's set: scanned, so it has a hash.
+    let private = b"ANN'S OWN CC".to_vec();
+    write_file(&ann.dir, "Mods/private.package", &private);
+    crate::commands::files::scan_files_inner(&ann.state, None, true).await.unwrap();
+
+    let got = ask(&bo.ep, &ann, Message::SeedFileRequest { hash: hex_hash(&private), size: private.len() as u64 }).await;
+    assert!(matches!(&got, Ok(Message::Error { message }) if message == "missing"), "{got:?}");
+    // A shared one is served to the same friend.
+    let got = ask(&bo.ep, &ann, Message::SeedFileRequest { hash: hex_hash(&set[0].1), size: set[0].1.len() as u64 }).await;
+    assert!(matches!(got, Ok(Message::FileHeader { .. })), "{got:?}");
+    // And a have-list never reveals the private one.
+    let asked = vec![crate::seed::prefix(&hex_hash(&private)).unwrap(), crate::seed::prefix(&hex_hash(&set[1].1)).unwrap()];
+    let got = ask(&bo.ep, &ann, Message::SeedHaveRequest { prefixes: crate::seed::encode_prefixes(&asked) }).await;
+    let Ok(Message::SeedHave { bits }) = got else { panic!("{got:?}") };
+    assert_eq!(crate::seed::decode_bits(&bits, 2), Some(vec![false, true]));
+}
