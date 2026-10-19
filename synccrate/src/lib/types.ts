@@ -558,6 +558,7 @@ export type Page =
   | "profiles"
   | "backups"
   | "modpacks"
+  | "tray"
   | "crews"
   | "activity"
   | "settings"
@@ -784,4 +785,36 @@ export interface RestoreResult {
 export interface OutdatedScripts {
   patch_time: number | null;
   paths: string[];
+}
+
+/** A saved Sims 4 household, lot or room (`commands::tray_gallery`). */
+export interface TrayItem {
+  key: string;
+  kind: "household" | "lot" | "room" | null;
+  name: string;
+  description: string;
+  files: string[];
+  size: number;
+  modified: number;
+  has_thumbnail: boolean;
+}
+
+export interface TrayCcFile {
+  path: string;
+  disabled: boolean;
+}
+
+export interface TrayCcView {
+  key: string;
+  /** Your packages this item uses. */
+  used: TrayCcFile[];
+  /** Host packages with CC it uses that you have nowhere. */
+  from_host: string[];
+}
+
+export type HostCc = "none" | "unsupported" | { checked: { files: number } } | { failed: { message: string } };
+
+export interface TrayCcReport {
+  items: TrayCcView[];
+  host: HostCc;
 }

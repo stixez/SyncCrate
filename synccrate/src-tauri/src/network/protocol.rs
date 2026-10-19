@@ -145,6 +145,14 @@ pub enum Message {
         #[serde(default)]
         reply: Option<crate::handoff::HandoffReply>,
     },
+    /// Client → host (feature `tray_cc`): which CC ids the host's shared
+    /// Sims 4 packages hold, to tell a friend what a Tray item is missing.
+    CcIndexRequest,
+    /// Host → client, only as the reply to `CcIndexRequest`.
+    CcIndexResponse {
+        #[serde(default)]
+        files: Vec<crate::sims_tray::CcIndexFile>,
+    },
 }
 
 /// Error a host sends when a client joins with a different game selected.

@@ -836,6 +836,11 @@ fn read_package_cached(path: &Path) -> Option<crate::sims_package::PackageInfo> 
     info
 }
 
+/// A Sims 4 package's CC ids (`sims_tray`), through the same cache.
+pub(crate) fn package_cc_ids(path: &Path) -> Vec<u64> {
+    read_package_cached(path).map(|i| i.cc_ids).unwrap_or_default()
+}
+
 fn is_jar(rel: &str) -> bool {
     let l = rel.to_ascii_lowercase();
     l.ends_with(".jar") || l.ends_with(".jar.disabled")
@@ -1237,7 +1242,7 @@ mod tests {
     #[test]
     fn sims_meta_prefers_the_catalog_name_and_reads_by_lines_as_authors() {
         use crate::sims_package::PackageInfo;
-        let info = PackageInfo { object_name: Some("Cinnamon Roll".into()), object_desc: Some("by icemunmun".into()), items: 3, thumbnail: None, sims3: false };
+        let info = PackageInfo { object_name: Some("Cinnamon Roll".into()), object_desc: Some("by icemunmun".into()), items: 3, thumbnail: None, sims3: false, cc_ids: vec![] };
         let m = sims_meta("Mods/food/icemunmun_CinnamonRolls.package", info);
         assert_eq!((m.name.as_str(), m.derived_name, m.is_file), ("Cinnamon Roll", false, true));
         assert_eq!((m.authors.clone(), m.description.clone(), m.items), (vec!["icemunmun".to_string()], None, Some(3)));

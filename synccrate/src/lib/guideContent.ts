@@ -276,10 +276,11 @@ export const GUIDE: GuideGroup[] = [
           "Outdated script mods are flagged after a game patch, and the thumbnail cache is cleared when new mods arrive.",
           "**Check for updates** finds names, pictures and newer versions on CurseForge for CC that doesn't carry its own, with a **What's new** link to the new file's page.",
           "Patreon early access or a \"no reupload\" creator? Open the item and use **Share as a link**: friends get the creator's page instead of a copy.",
+          "The **Tray** page (under The Sims 4 in the sidebar) shows your saved households, lots and rooms and the CC each one uses. Joined to a host, it finds the CC they have that an item is missing, and **Get missing files** downloads only that.",
           "Saves are personal: a crew set leaves them out unless you tick them.",
           "To share ReShade or GShade presets, add **The Sims 4 (ReShade)** or **(GShade)** as a game.",
         ],
-        keywords: "sims sims4 cc custom content script reshade gshade tray health resource.cfg lastexception duplicate curseforge patreon link",
+        keywords: "sims sims4 cc custom content script reshade gshade tray gallery household lot room missing cc health resource.cfg lastexception duplicate curseforge patreon link",
         go: { label: "Open Content", page: "content" },
       },
       {

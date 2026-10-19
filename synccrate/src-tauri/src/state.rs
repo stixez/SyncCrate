@@ -431,6 +431,10 @@ pub struct AppState {
     /// Client side: our offer to the host, and whether the host takes offers.
     pub offer_out: Option<crate::offers::OutgoingOffer>,
     pub offers_available: bool,
+    /// Client: the host answers `CcIndexRequest` (`crate::sims_tray::FEATURE`).
+    pub tray_cc_available: bool,
+    /// Client: the host's CC index, fetched when the Tray gallery first asks.
+    pub host_cc_index: Option<Arc<crate::sims_tray::CcIndex>>,
     /// Client: the host takes part in save handoff (`crate::handoff`).
     pub handoff_available: bool,
     /// Client: the host's node id is proven (we dialled it over iroh).
@@ -553,6 +557,8 @@ impl Default for AppState {
             offers_in: HashMap::new(),
             offer_out: None,
             offers_available: false,
+            tray_cc_available: false,
+            host_cc_index: None,
             handoff_available: false,
             host_proven: false,
             handoff_in: HashMap::new(),

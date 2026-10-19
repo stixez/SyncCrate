@@ -8,6 +8,7 @@ import ContentBrowser from "./components/ContentBrowser";
 const ProfileList = lazy(() => import("./components/ProfileList"));
 const BackupList = lazy(() => import("./components/BackupList"));
 const ModpackList = lazy(() => import("./components/ModpackList"));
+const TrayGallery = lazy(() => import("./components/TrayGallery"));
 const CrewList = lazy(() => import("./components/CrewList"));
 const ActivityLog = lazy(() => import("./components/ActivityLog"));
 const Settings = lazy(() => import("./components/Settings"));
@@ -412,6 +413,9 @@ function App() {
         return <BackupList key={selectedGame} gameId={selectedGame} />;
       case "modpacks":
         return <ModpackList gameId={selectedGame} />;
+      case "tray":
+        if (selectedGame === "sims4") return <TrayGallery key={selectedGame} />;
+        return <GameDashboard key={selectedGame} gameId={selectedGame} />;
       default:
         return <GameDashboard key={selectedGame} gameId={selectedGame} />;
     }

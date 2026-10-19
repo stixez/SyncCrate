@@ -1,6 +1,7 @@
 import { useState, useEffect, useMemo, useRef } from "react";
 import {
   LayoutDashboard,
+  LayoutGrid,
   FolderOpen,
   Archive,
   Activity,
@@ -95,6 +96,10 @@ const gameSubPages: { page: Page; label: string; icon: typeof LayoutDashboard }[
   { page: "backups", label: "Backups", icon: Archive },
   { page: "modpacks", label: "Modpacks", icon: Share2 },
 ];
+/** Sub pages only some games have. */
+const gameOnlyPages: Record<string, { page: Page; label: string; icon: typeof LayoutDashboard }[]> = {
+  sims4: [{ page: "tray", label: "Tray", icon: LayoutGrid }],
+};
 
 /** Crate glyph on a clipped neon tile (the app icon, redrawn in the HUD style). */
 export function BrandMark({ size = 28 }: { size?: number }) {
@@ -337,7 +342,7 @@ export default function Sidebar() {
                 {isSelected && isExpanded && (
                   <div className="pb-2 pl-[27px]">
                     <div className="border-l border-border">
-                      {gameSubPages.map(({ page: p, label, icon: Icon }) => {
+                      {[...gameSubPages, ...(gameOnlyPages[game.id] ?? [])].map(({ page: p, label, icon: Icon }) => {
                         const active = page === p && selectedGame === game.id;
                         return (
                           <button

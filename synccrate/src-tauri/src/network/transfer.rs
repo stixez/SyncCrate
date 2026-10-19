@@ -484,7 +484,7 @@ async fn handle_client(
                 game_id: Some(our_game),
                 node_id: our_node,
                 crews,
-                features: vec![crate::chat::FEATURE.to_string(), crate::offers::FEATURE.to_string(), crate::handoff::FEATURE.to_string(), crate::registry::EXTERNAL_FOLDERS_FEATURE.to_string()],
+                features: vec![crate::chat::FEATURE.to_string(), crate::offers::FEATURE.to_string(), crate::handoff::FEATURE.to_string(), crate::registry::EXTERNAL_FOLDERS_FEATURE.to_string(), crate::sims_tray::FEATURE.to_string()],
             },
         )
         .await?;
@@ -958,6 +958,11 @@ async fn handle_client(
             Message::Ping => {
                 // Keepalive — no-op, resets the idle timeout
             }
+            Message::CcIndexRequest => {
+                let files = crate::commands::tray_gallery::host_cc_index(&state).await;
+                let mut s = stream.lock().await;
+                protocol::send_message(&mut *s, &Message::CcIndexResponse { files }).await?;
+            }
             Message::OfferSync { files } => {
                 let reply = host_offer_sync(&state, &app, &peer_id, &peer_name, files).await;
                 let mut s = stream.lock().await;
@@ -1271,7 +1276,7 @@ pub(crate) async fn run_client_session(
                 game_id: Some(our_game),
                 node_id: our_node,
                 crews,
-                features: vec![crate::chat::FEATURE.to_string(), crate::offers::FEATURE.to_string(), crate::handoff::FEATURE.to_string(), crate::registry::EXTERNAL_FOLDERS_FEATURE.to_string()],
+                features: vec![crate::chat::FEATURE.to_string(), crate::offers::FEATURE.to_string(), crate::handoff::FEATURE.to_string(), crate::registry::EXTERNAL_FOLDERS_FEATURE.to_string(), crate::sims_tray::FEATURE.to_string()],
             },
         )
         .await?;
@@ -1307,7 +1312,7 @@ pub(crate) async fn run_client_session(
                         let _ = app.emit("crews-changed", serde_json::json!({}));
                     }
                 }
-                (name, clean_peer_text(&version, 32), supports_compression, game_id, host_node, (crate::chat::supports(&features), crate::offers::supports(&features), crate::handoff::supports(&features)))
+                (name, clean_peer_text(&version, 32), supports_compression, game_id, host_node, (crate::chat::supports(&features), crate::offers::supports(&features), crate::handoff::supports(&features), features.iter().any(|f| f == crate::sims_tray::FEATURE)))
             }
             // Shown to the user: a host must not be able to paste a novel into the UI.
             Message::Error { message } => return Err(clean_peer_text(&message, 300)),
@@ -1420,6 +1425,8 @@ pub(crate) async fn run_client_session(
         app_state.chat.available = host_chat.0;
         app_state.offers_available = host_chat.1;
         app_state.handoff_available = host_chat.2;
+        app_state.tray_cc_available = host_chat.3;
+        app_state.host_cc_index = None;
         app_state.host_proven = dialled_node.is_some();
         app_state.offer_out = None;
     }
@@ -2077,6 +2084,40 @@ pub async fn refresh_remote_manifest(
     conn.remote_manifest = Some(manifest.clone());
     conn.remote_links = links;
     Ok(manifest)
+}
+
+/// The host's CC index (feature `tray_cc`), for the Tray gallery. The host
+/// reads its packages' indexes first, which can take a while on a big Mods
+/// folder it hasn't read yet.
+pub async fn request_cc_index(state: &Arc<Mutex<AppState>>, peer_id: &str) -> Result<Vec<crate::sims_tray::CcIndexFile>, String> {
+    let stream = {
+        let app_state = state.lock().await;
+        app_state.connections.get(peer_id).map(|c| c.stream.clone()).ok_or_else(|| format!("No connection for peer '{}'", peer_id))?
+    };
+    let mut s = lock_stream(&stream, state, peer_id, false).await?;
+    protocol::send_message(&mut *s, &Message::CcIndexRequest).await?;
+    loop {
+        let msg = match protocol::try_recv_message(&mut *s, std::time::Duration::from_secs(300)).await? {
+            Some(m) => m,
+            None => {
+                s.mark_abandoned();
+                return Err("Timed out waiting for the host's CC list".to_string());
+            }
+        };
+        match msg {
+            Message::CcIndexResponse { files } => return Ok(files),
+            Message::GameInfoExchange { game_info } => {
+                let sanitized = sanitize_game_info(game_info);
+                let mut app_state = state.lock().await;
+                if let Some(conn) = app_state.connections.get_mut(peer_id) {
+                    conn.info.game_info = Some(sanitized);
+                }
+            }
+            Message::Error { message } => return Err(clean_peer_text(&message, 300)),
+            Message::Disconnect => return Err("Host disconnected".to_string()),
+            _ => {}
+        }
+    }
 }
 
 /// What a download may do to a file already at its destination.

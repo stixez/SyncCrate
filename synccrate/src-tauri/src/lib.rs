@@ -10,6 +10,7 @@ mod discord;
 mod curseforge;
 mod mod_meta;
 mod sims_package;
+mod sims_tray;
 mod source_links;
 mod mod_updates;
 mod offers;
@@ -43,6 +44,8 @@ mod handoff_e2e_tests;
 mod extra_folders_e2e_tests;
 #[cfg(test)]
 mod source_links_e2e_tests;
+#[cfg(test)]
+mod tray_cc_e2e_tests;
 
 use state::AppState;
 use std::sync::Arc;
@@ -509,6 +512,10 @@ pub fn run() {
             commands::mod_info::get_mod_icon,
             commands::mod_info::check_mod_updates,
             commands::mod_info::forget_curseforge_results,
+            commands::tray_gallery::list_tray_items,
+            commands::tray_gallery::get_tray_thumbnail,
+            commands::tray_gallery::check_tray_cc,
+            commands::tray_gallery::plan_tray_cc,
             commands::offers::offer_files,
             commands::offers::cancel_offer,
             commands::offers::get_outgoing_offer,

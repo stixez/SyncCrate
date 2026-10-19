@@ -22,6 +22,11 @@ use std::io::{Read, Seek, SeekFrom};
 pub const T_STBL: u32 = 0x220557DA;
 pub const T_COBJ: u32 = 0x319E4F1D;
 pub const T_CASP: u32 = 0x034AEECB;
+pub const T_OBJD: u32 = 0xC0DB5AE7;
+/// Resources a Tray item refers to by instance (see `sims_tray`).
+pub const CC_ID_TYPES: [u32; 3] = [T_CASP, T_COBJ, T_OBJD];
+/// Merged packages hold a few thousand; past this it isn't CC.
+pub const MAX_CC_IDS: usize = 200_000;
 /// CAS part, build/buy and body part thumbnails.
 pub const THUMB_TYPES: [u32; 3] = [0x3C1AF1F2, 0x3C2A8647, 0x5B282D45];
 /// Sims 3 `THUM` (CAS and object thumbnails, three sizes each) and `ICON`
@@ -83,6 +88,9 @@ pub struct PackageInfo {
     pub thumbnail: Option<ResourceRef>,
     /// A Sims 3 package (DBPF 2.0) rather than Sims 4 (2.1).
     pub sims3: bool,
+    /// Sorted, deduplicated instances of its CAS parts and objects (Sims 4
+    /// only, 64-bit ones only: `sims_tray::MIN_CC_ID`).
+    pub cc_ids: Vec<u64>,
 }
 
 fn u16_at(b: &[u8], p: usize) -> Option<u16> {
@@ -285,6 +293,17 @@ pub fn read_package<R: Read + Seek>(r: &mut R, file_len: u64, max_thumb: u32) ->
         items: index.iter().filter(|e| e.rtype == T_COBJ || e.rtype == T_CASP).count().min(u32::MAX as usize) as u32,
         ..Default::default()
     };
+    if !sims3 {
+        let mut ids: Vec<u64> = index
+            .iter()
+            .filter(|e| CC_ID_TYPES.contains(&e.rtype) && e.instance >= crate::sims_tray::MIN_CC_ID)
+            .map(|e| e.instance)
+            .take(MAX_CC_IDS)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        info.cc_ids = ids;
+    }
     // The largest thumbnail that fits: merged packages hold one per item and
     // size, and the big ones look best in the details panel.
     info.thumbnail = index
@@ -546,5 +565,18 @@ pub(crate) mod tests {
         assert_eq!(parse_stbl(&full), vec![(1, "One".to_string()), (2, "Two".to_string())]);
         assert_eq!(parse_stbl(&full[..full.len() - 2]), vec![(1, "One".to_string())]);
         assert!(parse_stbl(b"NOPE").is_empty());
+    }
+    #[test]
+    fn lists_64_bit_cc_ids_once() {
+        let big = 0x8A12_3456_789A_BCDEu64;
+        let pkg = package(&[
+            (T_CASP, big, vec![1], false),
+            (T_COBJ, 0x0852_54E6_CDD8_C3DA, cobj(1, 2), false),
+            (T_OBJD, big, vec![2], false),
+            (T_CASP, 0x2F67_7A40, vec![3], false), // EA-style 32-bit id
+            (T_STBL, 0x9000_0000_0000_0001, stbl(&[]), false),
+        ]);
+        let info = read_package(&mut Cursor::new(&pkg), pkg.len() as u64, 1 << 20).unwrap();
+        assert_eq!(info.cc_ids, vec![0x0852_54E6_CDD8_C3DA, big]);
     }
 }
