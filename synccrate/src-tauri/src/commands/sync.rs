@@ -816,6 +816,12 @@ async fn run_sync(
         if !cancelled && CANCEL_SYNC.swap(false, std::sync::atomic::Ordering::SeqCst) {
             cancelled = true;
         }
+        if cancelled && !ahead.is_empty() {
+            // The downloads still running must see it too (a friend's stops
+            // at once, and none falls back to the host): set again until
+            // they're booked, cleared after the loop.
+            CANCEL_SYNC.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         if cancelled {
             // Nothing new starts, but downloads already running ahead still
             // finish (or stop) and are booked below: a file they wrote must
@@ -859,8 +865,9 @@ async fn run_sync(
                 // condition `receive_target` used to choose it (replace vs.
                 // new), kept here for the undo record.
                 let is_replace = plan.use_theirs.contains_key(&file_info.relative_path);
+                let running_ahead = ahead.contains_key(&index);
                 let friend = match &seeds {
-                    Some(session) => {
+                    Some(session) if !running_ahead && !cancelled => {
                         if session.have_due() {
                             let remaining: Vec<String> = actions[index..]
                                 .iter()
@@ -871,9 +878,9 @@ async fn run_sync(
                                 .collect();
                             session.refresh_have(remaining).await;
                         }
-                        session.reserve(&file_info.hash).map(|node| (session.as_ref(), node))
+                        session.hold(&file_info.hash)
                     }
-                    None => None,
+                    _ => None,
                 };
                 // Start the next few files a friend has, so they arrive while
                 // this one does.
@@ -881,31 +888,34 @@ async fn run_sync(
                     let slots = crate::seed::AHEAD.saturating_sub(ahead.len());
                     if slots > 0 {
                         let in_flight: HashSet<String> = ahead.values().map(|(k, _)| k.clone()).collect();
-                        let upcoming: Vec<(usize, String)> = actions
+                        // Lazy, and the cheap check first: paths and folder
+                        // checks only for files a free friend has.
+                        let upcoming = actions
                             .iter()
                             .enumerate()
                             .skip(index + 1)
                             .take(crate::seed::AHEAD_SCAN)
                             .filter_map(|(j, a)| match a {
-                                SyncAction::ReceiveFromRemote(f) if !ahead.contains_key(&j) && !f.hash.is_empty() && !excluded.contains(f.relative_path.as_str()) => {
+                                SyncAction::ReceiveFromRemote(f) if !ahead.contains_key(&j) && !f.hash.is_empty() && !excluded.contains(f.relative_path.as_str()) && session.can_pick(&f.hash) => {
                                     let (remote, local, _) = receive_target(plan, f);
                                     // The same check the loop makes at its turn: nothing
                                     // outside the content folders is ever started.
                                     (diff::path_accepted_by(&content_types, &local) && diff::path_accepted_by(&content_types, &remote)).then(|| (j, diff::match_key(&local)))
                                 }
                                 _ => None,
-                            })
-                            .collect();
+                            });
                         let has_friend = |j: usize| matches!(&actions[j], SyncAction::ReceiveFromRemote(f) if session.can_pick(&f.hash));
-                        let chosen = crate::seed::pick_ahead(upcoming.iter().map(|(j, k)| (*j, k.as_str())), has_friend, &in_flight, &diff::match_key(&local_path), slots);
+                        let chosen = crate::seed::pick_ahead(upcoming, has_friend, &in_flight, &diff::match_key(&local_path), slots);
                         for j in chosen {
                             let SyncAction::ReceiveFromRemote(f) = &actions[j] else { continue };
-                            let Some(node) = session.reserve(&f.hash) else { continue };
+                            let Some(hold) = session.hold(&f.hash) else { continue };
                             let (remote, local, policy) = receive_target(plan, f);
                             let key = diff::match_key(&local);
-                            let (st, pid, base, session, f) = (state.clone(), peer_id.to_string(), base_path.to_string(), session.clone(), f.clone());
+                            let (st, pid, base, f) = (state.clone(), peer_id.to_string(), base_path.to_string(), f.clone());
                             let task = tokio::spawn(async move {
-                                let result = transfer::receive_file(
+                                // Released when the task ends, a panic included.
+                                let hold = hold;
+                                transfer::receive_file(
                                     &st,
                                     &pid,
                                     &base,
@@ -916,12 +926,10 @@ async fn run_sync(
                                         expected_size: Some(f.size),
                                         policy,
                                         modified_secs: Some(f.modified),
-                                        seed: Some((session.as_ref(), node.as_str())),
+                                        seed: Some((hold.session.as_ref(), hold.node.as_str())),
                                     },
                                 )
-                                .await;
-                                session.release(&node);
-                                result
+                                .await
                             });
                             ahead.insert(j, (key, task));
                         }
@@ -941,15 +949,13 @@ async fn run_sync(
                                 expected_size: Some(file_info.size),
                                 policy,
                                 modified_secs: Some(file_info.modified),
-                                seed: friend.as_ref().map(|(s, node)| (*s, node.as_str())),
+                                seed: friend.as_ref().map(|h| (h.session.as_ref(), h.node.as_str())),
                             },
                         )
                         .await
                     }
                 };
-                if let Some((s, node)) = &friend {
-                    s.release(node);
-                }
+                drop(friend);
                 // Friends in a Party-mode room can get it from us now, before
                 // a rescan has its hash.
                 if seeds.is_some() && result.is_ok() && !file_info.hash.is_empty() {
@@ -1155,6 +1161,10 @@ async fn run_sync(
         for (_, (_, task)) in ahead.drain() {
             let _ = task.await;
         }
+    }
+    if cancelled {
+        // Set again for the downloads ahead (above); this sync is over.
+        CANCEL_SYNC.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     let phase = if cancelled {

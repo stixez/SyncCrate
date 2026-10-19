@@ -190,18 +190,22 @@ pub const AHEAD_SCAN: usize = 256;
 /// path's match key) in plan order, `has_friend` says whether a friend has
 /// it. Never two at once for one destination (names that differ only in
 /// case are one file on Windows), nor one for the current file's.
-pub fn pick_ahead<'a>(upcoming: impl Iterator<Item = (usize, &'a str)>, has_friend: impl Fn(usize) -> bool, in_flight: &HashSet<String>, current: &str, slots: usize) -> Vec<usize> {
-    let mut taken: HashSet<&str> = HashSet::new();
+pub fn pick_ahead(upcoming: impl Iterator<Item = (usize, String)>, has_friend: impl Fn(usize) -> bool, in_flight: &HashSet<String>, current: &str, slots: usize) -> Vec<usize> {
+    let mut taken: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
+    if slots == 0 {
+        return out;
+    }
+    // Lazy: the caller's work per file (paths, checks) stops once full.
     for (index, key) in upcoming {
-        if out.len() >= slots {
-            break;
-        }
-        if key == current || in_flight.contains(key) || !taken.insert(key) {
+        if key == current || in_flight.contains(&key) || !taken.insert(key) {
             continue;
         }
         if has_friend(index) {
             out.push(index);
+            if out.len() >= slots {
+                break;
+            }
         }
     }
     out
@@ -307,10 +311,16 @@ mod tests {
     fn running_ahead_skips_busy_destinations_and_files_no_friend_has() {
         let upcoming = [(3, "mods/a.package"), (4, "mods/b.package"), (5, "mods/a.package"), (6, "mods/c.package"), (7, "mods/d.package"), (8, "mods/e.package")];
         let in_flight: HashSet<String> = ["mods/c.package".to_string()].into();
-        let picked = pick_ahead(upcoming.iter().copied(), |i| i != 4, &in_flight, "mods/x.package", 3);
+        let owned = || upcoming.iter().map(|(i, k)| (*i, k.to_string()));
+        let picked = pick_ahead(owned(), |i| i != 4, &in_flight, "mods/x.package", 3);
         assert_eq!(picked, [3, 7, 8], "b: no friend; a twice: once; c: already running");
-        assert_eq!(pick_ahead(upcoming.iter().copied(), |_| true, &HashSet::new(), "mods/a.package", 10), [4, 6, 7, 8], "never the current file's destination");
-        assert!(pick_ahead(upcoming.iter().copied(), |_| true, &HashSet::new(), "", 0).is_empty());
+        assert_eq!(pick_ahead(owned(), |_| true, &HashSet::new(), "mods/a.package", 10), [4, 6, 7, 8], "never the current file's destination");
+        assert!(pick_ahead(owned(), |_| true, &HashSet::new(), "", 0).is_empty());
+        // Stops reading the list once full.
+        let read = std::cell::Cell::new(0);
+        let counted = owned().inspect(|_| read.set(read.get() + 1));
+        assert_eq!(pick_ahead(counted, |_| true, &HashSet::new(), "", 1), [3]);
+        assert_eq!(read.get(), 1);
     }
 
     #[test]

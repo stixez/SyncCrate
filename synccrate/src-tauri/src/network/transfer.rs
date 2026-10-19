@@ -2497,6 +2497,12 @@ pub async fn receive_file(
 async fn fetch_from_host(state: &Arc<Mutex<AppState>>, connection: &Arc<Mutex<PeerStream>>, peer_id: &str, req: &ReceiveRequest<'_>, tmp_path: &std::path::Path) -> Result<(), String> {
     // Hold stream lock for the entire file transfer to prevent message interleaving
     let mut s = lock_stream(&connection, state, peer_id, true).await?;
+    // Checked again once we have it: a download that waited here behind
+    // another (Party mode runs some ahead) must not start after Cancel. The
+    // wait only looks at Cancel when a 1 s slice runs out.
+    if crate::commands::sync::cancel_requested() {
+        return Err("Sync cancelled".to_string());
+    }
 
     // Send file request
     protocol::send_message(&mut *s, &Message::FileRequest { path: req.remote_path.to_string() }).await?;

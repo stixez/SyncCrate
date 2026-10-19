@@ -427,8 +427,12 @@ async fn with_two_friends_downloads_run_side_by_side() {
 
     sync(&bo).await;
     assert_files(&bo, &set);
-    let parallel = bo.state.lock().await.seed_last_parallel;
+    let (parallel, busy) = {
+        let st = bo.state.lock().await;
+        (st.seed_last_parallel, st.seed_last_busy)
+    };
     assert!(parallel >= 2, "friend downloads ran side by side: {parallel}");
+    assert_eq!(busy, 0, "never more asked of a friend than it serves at once");
     assert!(parallel <= crate::seed::AHEAD + 1, "never more than the window: {parallel}");
     assert!(from_friends(&bo).await > 0);
 }
@@ -470,4 +474,79 @@ async fn cancel_while_downloads_run_ahead_books_every_file_written() {
     let record = crate::commands::undo::read_record_strict("sims4").unwrap().expect("an undo record");
     let booked: std::collections::BTreeSet<String> = record.added.iter().map(|f| f.relative_path.clone()).collect();
     assert_eq!(booked, on_disk, "every file written is in the undo record, and only those");
+}
+
+#[tokio::test]
+async fn cancel_reaches_downloads_already_running_ahead() {
+    let _g = e2e_guard().await;
+    let set = files(6, 50_000);
+    let (_host, port) = host_with(&set).await;
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mal = bad_friend(port, "seed-acancel-mal", Misbehave::Stall, asked.clone()).await;
+    let bo = friend(port, "seed-acancel-bo", "Bo").await;
+    seeds_known(&[&mal, &bo], 2).await;
+    compute_plan(&bo.state).await.expect("plan");
+    let running = spawn_sync(bo.state.clone());
+    let a = asked.clone();
+    until(
+        "the current file and one ahead to be stuck on the stalling friend",
+        Box::new(move || {
+            let a = a.clone();
+            Box::pin(async move { a.load(std::sync::atomic::Ordering::SeqCst) >= 2 })
+        }),
+    )
+    .await;
+    let started = std::time::Instant::now();
+    crate::commands::sync::cancel_sync_inner(&bo.state).await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(30), running).await.expect("stops after Cancel");
+    // Without Cancel reaching the one ahead, it waits out the progress
+    // check (10 s) and then the host sends the file anyway.
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    for (p, _) in &set {
+        assert!(!file_exists(&bo.dir, p), "{p}: nothing downloaded after Cancel");
+    }
+    assert!(no_leftover_temp_files(&bo.dir));
+    assert!(!crate::commands::sync::cancel_requested(), "the flag doesn't outlive the sync");
+}
+
+#[tokio::test]
+async fn after_cancel_queued_host_fallbacks_do_not_download() {
+    let _g = e2e_guard().await;
+    // Slow uploads (the host's too, same process): files queue for the host.
+    crate::network::limiter::set_rate(300 * 1024);
+    struct Unlimit;
+    impl Drop for Unlimit {
+        fn drop(&mut self) {
+            crate::network::limiter::set_rate(0);
+        }
+    }
+    let _unlimit = Unlimit;
+    let set = files(8, 300_000);
+    let (_host, port) = host_with(&set).await;
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // Fails every file at once, so they all fall back to the host and wait
+    // for its connection behind each other.
+    let mal = bad_friend(port, "seed-qcancel-mal", Misbehave::DropMidFile, asked.clone()).await;
+    let bo = friend(port, "seed-qcancel-bo", "Bo").await;
+    seeds_known(&[&mal, &bo], 2).await;
+    compute_plan(&bo.state).await.expect("plan");
+    let running = spawn_sync(bo.state.clone());
+    let (d, names): (std::path::PathBuf, Vec<String>) = (bo.dir.clone(), set.iter().map(|(p, _)| p.clone()).collect());
+    until(
+        "the host to have sent a first file, the others queued behind it",
+        Box::new(move || {
+            let (d, names) = (d.clone(), names.clone());
+            Box::pin(async move { names.iter().any(|p| file_exists(&d, p)) })
+        }),
+    )
+    .await;
+    let count = |dir: &std::path::Path| set.iter().filter(|(p, _)| file_exists(dir, p)).count();
+    let at_cancel = count(&bo.dir);
+    crate::commands::sync::cancel_sync_inner(&bo.state).await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(60), running).await.expect("stops after Cancel");
+    let after = count(&bo.dir);
+    // The file the host was sending when Cancel came may still finish
+    // (never cut mid-file); nothing queued behind it starts.
+    assert!(after <= at_cancel + 1, "{at_cancel} at Cancel, {after} after");
+    assert!(no_leftover_temp_files(&bo.dir));
 }

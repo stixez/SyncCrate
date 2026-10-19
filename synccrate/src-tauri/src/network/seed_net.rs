@@ -476,6 +476,13 @@ impl SeedSession {
         self.planner().release(node);
     }
 
+    /// `reserve`, released when the returned hold is dropped: a download
+    /// task that panics must not keep the friend's slot for the whole sync.
+    pub fn hold(self: &Arc<Self>, hash: &str) -> Option<Hold> {
+        let node = self.reserve(hash)?;
+        Some(Hold { session: self.clone(), node })
+    }
+
     /// Get `hash` from `node` into `tmp_path`, checked like any download.
     /// Cut off when it stops moving (`RECEIVE_LIMITS`), and Cancel stops it
     /// at once (`receive_file` then ends the file).
@@ -523,6 +530,18 @@ impl SeedSession {
             _ => return Err(fail("unexpected answer")),
         }
         crate::network::transfer::receive_file_body_limited(&mut s, tmp_path, size, hash, label, Some(RECEIVE_LIMITS)).await.map_err(|(e, _)| fail(e))
+    }
+}
+
+/// A friend's slot held for one download (`SeedSession::hold`).
+pub struct Hold {
+    pub session: Arc<SeedSession>,
+    pub node: String,
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.session.release(&self.node);
     }
 }
 
