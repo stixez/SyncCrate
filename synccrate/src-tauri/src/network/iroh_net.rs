@@ -139,9 +139,10 @@ async fn accept_loop(ep: Endpoint, state: Arc<Mutex<AppState>>, app: Events) {
                 drop(incoming);
                 return;
             };
-            // What it wants and where from, before the TLS handshake: a
-            // Party-mode friend only takes friend-to-friend connections from
-            // the LAN, and nothing else is worth the handshake's work.
+            // What it wants, before the TLS handshake: a Party-mode friend only
+            // takes friend-to-friend connections, a host only its own. Where
+            // from is checked after it (`seed_net::serve`): the first packet
+            // may come over a relay before the direct LAN path takes over.
             let mut accepting = match incoming.accept() {
                 Ok(a) => a,
                 Err(e) => {
@@ -151,8 +152,7 @@ async fn accept_loop(ep: Endpoint, state: Arc<Mutex<AppState>>, app: Events) {
             };
             let Ok(alpn) = accepting.alpn().await else { return };
             let seeding = alpn == crate::seed::ALPN;
-            let from_lan = matches!(accepting.remote_addr(), iroh::endpoint::IncomingAddr::Ip(a) if crate::seed::is_lan_ip(a.ip()));
-            if (seeding && !(party && from_lan)) || (!seeding && !hosting) {
+            if (seeding && !party) || (!seeding && !hosting) {
                 return;
             }
             let conn = match accepting.await {

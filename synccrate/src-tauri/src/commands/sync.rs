@@ -879,7 +879,9 @@ async fn run_sync(
                 // Friends in a Party-mode room can get it from us now, before
                 // a rescan has its hash.
                 if seeds.is_some() && result.is_ok() && !file_info.hash.is_empty() {
-                    state.lock().await.seedable.insert(file_info.hash.clone(), local_path.clone());
+                    let mut st = state.lock().await;
+                    st.seedable.insert(file_info.hash.clone(), local_path.clone());
+                    st.seed_gen += 1;
                 }
                 match result {
                     // Already there with the right content: nothing was

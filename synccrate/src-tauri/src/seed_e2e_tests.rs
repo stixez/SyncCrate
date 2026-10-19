@@ -283,8 +283,9 @@ enum Misbehave {
     DropMidFile,
 }
 
-/// A friend in the room that claims to have everything and then misbehaves.
-async fn bad_friend(port: u16, label: &str, how: Misbehave) -> Friend {
+/// A friend in the room that claims to have everything and then misbehaves;
+/// `asked` counts the file requests it got.
+async fn bad_friend(port: u16, label: &str, how: Misbehave, asked: Arc<std::sync::atomic::AtomicUsize>) -> Friend {
     let dir = temp_dir(label);
     let state = make_state("sims4", &dir);
     let ep = seed_endpoint().await;
@@ -298,10 +299,12 @@ async fn bad_friend(port: u16, label: &str, how: Misbehave) -> Friend {
     let accept = ep.clone();
     tokio::spawn(async move {
         while let Some(incoming) = accept.accept().await {
+            let asked = asked.clone();
             tokio::spawn(async move {
                 let Ok(conn) = incoming.await else { return };
                 while let Ok((send, recv)) = conn.accept_bi().await {
                     let mut s = crate::network::stream::PeerStream::iroh(conn.clone(), send, recv);
+                    let asked = asked.clone();
                     tokio::spawn(async move {
                         let Ok(Some(msg)) = protocol::try_recv_message(&mut s, Duration::from_secs(10)).await else { return };
                         match msg {
@@ -311,6 +314,7 @@ async fn bad_friend(port: u16, label: &str, how: Misbehave) -> Friend {
                                 tokio::time::sleep(Duration::from_secs(1)).await;
                             }
                             Message::SeedFileRequest { hash, size, .. } => {
+                                asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                                 let _ = protocol::send_message(&mut s, &Message::FileHeader { path: hash.clone(), size, hash }).await;
                                 match how {
                                     Misbehave::Stall => tokio::time::sleep(Duration::from_secs(120)).await,
@@ -336,14 +340,17 @@ async fn bad_friend(port: u16, label: &str, how: Misbehave) -> Friend {
 async fn misbehaving_friend_case(how: Misbehave, label: &str) {
     let set = files(1, 50_000);
     let (_host, port) = host_with(&set).await;
-    let mal = bad_friend(port, &format!("{label}-mal"), how).await;
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mal = bad_friend(port, &format!("{label}-mal"), how, asked.clone()).await;
     let bo = friend(port, &format!("{label}-bo"), "Bo").await;
     seeds_known(&[&mal, &bo], 2).await;
     let started = std::time::Instant::now();
     sync(&bo).await;
     assert_files(&bo, &set);
+    assert!(asked.load(std::sync::atomic::Ordering::SeqCst) >= 1, "the bad friend was really asked");
     assert_eq!(from_friends(&bo).await, 0, "nothing came from the bad friend");
-    assert!(started.elapsed() < crate::network::seed_net::transfer_deadline(50_000) + Duration::from_secs(10), "{:?}", started.elapsed());
+    // Cut off by the progress check, not after some long timeout.
+    assert!(started.elapsed() < crate::network::seed_net::RECEIVE_LIMITS.window * 2 + Duration::from_secs(10), "{:?}", started.elapsed());
 }
 
 #[tokio::test]
@@ -366,8 +373,39 @@ async fn an_oversized_request_is_refused_unread() {
     let ann = friend(port, "seed-big-ann", "Ann").await;
     let bo = friend(port, "seed-big-bo", "Bo").await;
     seeds_known(&[&ann, &bo], 2).await;
-    let token = bo.state.lock().await.room_view.token.clone();
-    let huge = crate::seed::encode_prefixes(&vec![7u64; 600_000]);
-    let got = ask(&bo.ep, &ann, Message::SeedHaveRequest { token, prefixes: huge }).await;
-    assert!(!matches!(got, Ok(Message::SeedHave { .. })), "{got:?}");
+    // Over the 4 MB cap but nothing else wrong with it: a wrong token would
+    // be answered ("not in this room") if the message were read at all.
+    let got = ask(&bo.ep, &ann, Message::SeedHaveRequest { token: "x".repeat(5 * 1024 * 1024), prefixes: crate::seed::encode_prefixes(&[7]) }).await;
+    assert!(got.is_err(), "refused unread, not answered: {got:?}");
+    // The same request under the cap is read and answered.
+    let got = ask(&bo.ep, &ann, Message::SeedHaveRequest { token: "x".repeat(1024), prefixes: crate::seed::encode_prefixes(&[7]) }).await;
+    assert!(matches!(&got, Ok(Message::Error { message }) if message == "not in this room"), "{got:?}");
+}
+
+#[tokio::test]
+async fn cancel_during_a_friend_transfer_stops_without_the_host_sending_it() {
+    let _g = e2e_guard().await;
+    let set = files(1, 50_000);
+    let (_host, port) = host_with(&set).await;
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mal = bad_friend(port, "seed-cancel-mal", Misbehave::Stall, asked.clone()).await;
+    let bo = friend(port, "seed-cancel-bo", "Bo").await;
+    seeds_known(&[&mal, &bo], 2).await;
+    compute_plan(&bo.state).await.expect("plan");
+    let sync = spawn_sync(bo.state.clone());
+    let a = asked.clone();
+    until(
+        "Bo to ask the stalling friend",
+        Box::new(move || {
+            let a = a.clone();
+            Box::pin(async move { a.load(std::sync::atomic::Ordering::SeqCst) >= 1 })
+        }),
+    )
+    .await;
+    let started = std::time::Instant::now();
+    crate::commands::sync::cancel_sync_inner(&bo.state).await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(10), sync).await.expect("the sync stops soon after Cancel");
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    assert!(!file_exists(&bo.dir, &set[0].0), "the host didn't send it after Cancel");
+    assert!(no_leftover_temp_files(&bo.dir));
 }

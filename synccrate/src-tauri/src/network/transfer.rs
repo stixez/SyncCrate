@@ -1473,6 +1473,8 @@ pub(crate) async fn run_client_session(
         // A new host must not see the last session's "done".
         app_state.room_local = Default::default();
         app_state.seedable.clear();
+        app_state.seed_cache = None;
+        app_state.seed_gen += 1;
         app_state.host_cc_index = None;
         app_state.host_cc_error = None;
         app_state.host_proven = dialled_node.is_some();
@@ -2450,6 +2452,16 @@ pub async fn receive_file(
             }
         }
     }
+    // Cancel ends this file: falling back to the host would download the
+    // whole of it anyway (it answers at once, so its wait never sees Cancel).
+    if crate::commands::sync::cancel_requested() {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err("Sync cancelled".to_string());
+    }
+    // After a failed friend transfer, a fresh temp file: on Windows the old
+    // one can still be open in a write that was cut off, and creating it
+    // again then fails with "access denied".
+    let tmp_path = if req.seed.is_some() && !from_friend { tmp_path.with_extension("host.tmp") } else { tmp_path };
     if !from_friend {
         fetch_from_host(state, &connection, peer_id, &req, &tmp_path).await?;
     }
@@ -2582,6 +2594,29 @@ pub(crate) async fn receive_file_body(
     expected_hash: &str,
     path: &str,
 ) -> Result<(), (String, bool)> {
+    receive_file_body_limited(s, tmp_path, expected_size, expected_hash, path, None).await
+}
+
+/// Limits for a body from a friend (Party mode), who is less trusted than
+/// the host: smaller messages, and it must keep making progress.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FriendLimits {
+    pub max_message: usize,
+    /// At least `min_bytes` per `window`, or the transfer is cut off. Low
+    /// enough for any upload limit a friend set; a fixed per-file deadline
+    /// failed every big file under a strict one.
+    pub min_bytes: u64,
+    pub window: std::time::Duration,
+}
+
+pub(crate) async fn receive_file_body_limited(
+    s: &mut PeerStream,
+    tmp_path: &std::path::Path,
+    expected_size: u64,
+    expected_hash: &str,
+    path: &str,
+    limits: Option<FriendLimits>,
+) -> Result<(), (String, bool)> {
     if expected_size > MAX_FILE_SIZE {
         return Err((format!("File too large: {} bytes (max {} bytes)", expected_size, MAX_FILE_SIZE), false));
     }
@@ -2591,9 +2626,21 @@ pub(crate) async fn receive_file_body(
         .map_err(|e| (format!("Failed to create temp file: {}", e), false))?;
     let mut hasher = Sha256::new();
     let mut bytes_written = 0u64;
+    let mut window = (std::time::Instant::now(), 0u64);
 
     loop {
-        let msg = protocol::recv_message(s).await.map_err(|e| (e, false))?;
+        let msg = match limits {
+            None => protocol::recv_message(s).await.map_err(|e| (e, false))?,
+            Some(l) => {
+                if window.0.elapsed() >= l.window {
+                    if bytes_written - window.1 < l.min_bytes {
+                        return Err(("Too slow".to_string(), false));
+                    }
+                    window = (std::time::Instant::now(), bytes_written);
+                }
+                protocol::try_recv_message_capped(s, l.window, l.max_message).await.map_err(|e| (e, false))?.ok_or_else(|| ("Stopped sending".to_string(), false))?
+            }
+        };
         match msg {
             Message::FileChunk { data, compressed, .. } => {
                 let raw_decoded = BASE64.decode(&data).map_err(|e| (e.to_string(), false))?;

@@ -36,15 +36,21 @@ const REPLY_WAIT: Duration = Duration::from_secs(5);
 /// How often a sync asks friends again what they have.
 const HAVE_REFRESH: Duration = Duration::from_secs(5);
 const CHUNK: usize = 65536;
-/// Slower than this, a friend transfer is cut off (and the file comes from
-/// the host): a friend trickling a byte every few seconds must not hold up
-/// a sync, or an upload slot, for ever.
-const MIN_RATE: u64 = 256 * 1024;
-
-/// How long a transfer of `size` bytes may take between friends.
-pub fn transfer_deadline(size: u64) -> Duration {
-    Duration::from_secs(10 + size / MIN_RATE)
-}
+/// A friend transfer must keep moving, or it's cut off (and the file comes
+/// from the host): a friend trickling a byte every few seconds must not hold
+/// up a sync, or an upload slot, for ever. Progress, not a deadline per
+/// file: under a strict upload limit a big file is slow but still moving.
+pub const RECEIVE_LIMITS: crate::network::transfer::FriendLimits = crate::network::transfer::FriendLimits {
+    // A 64 KB chunk is ~88 KB as JSON.
+    max_message: 1024 * 1024,
+    min_bytes: 64 * 1024,
+    window: Duration::from_secs(10),
+};
+/// A write the reader doesn't take for this long: it stopped reading.
+const SEND_STALL: Duration = Duration::from_secs(15);
+/// How long a new connection may take to settle on a direct LAN path (it
+/// can start on a relay and move over).
+const DIRECT_WAIT: Duration = Duration::from_secs(2);
 
 static SERVED: std::sync::Mutex<Option<HashMap<String, usize>>> = std::sync::Mutex::new(None);
 
@@ -135,8 +141,13 @@ fn allowed(st: &AppState, node: &str, token: &str) -> bool {
 /// friend's request asks, and building it clones every path.
 fn servable(st: &mut AppState) -> Arc<HashMap<String, (u64, String)>> {
     let Some(host) = st.connections.values().next().and_then(|c| c.remote_manifest.as_ref()) else { return Arc::default() };
-    let key = (st.local_manifest.generated_at, host.generated_at, host.files.len(), st.local_manifest.files.len(), st.seedable.len());
+    // `generated_at` is in seconds: two scans in one second must still
+    // rebuild it, so the change counter is part of the key.
+    let key = (st.local_manifest.generated_at, host.generated_at, host.files.len(), st.local_manifest.files.len(), st.seed_gen);
     if let Some((k, map)) = &st.seed_cache {
+        // Same lists and nothing received since; a rescan within the same
+        // second with the same count is caught by the hashes we check at
+        // serve time anyway (size on disk, then the receiver's hash).
         if *k == key {
             return map.clone();
         }
@@ -166,6 +177,20 @@ fn is_direct_lan(conn: &iroh::endpoint::Connection) -> bool {
     conn.paths().iter().any(|p| p.is_selected() && matches!(p.remote_addr(), iroh::TransportAddr::Ip(a) if seed::is_lan_ip(a.ip())))
 }
 
+/// `is_direct_lan`, giving a fresh connection `DIRECT_WAIT` to get there.
+async fn settles_direct_lan(conn: &iroh::endpoint::Connection) -> bool {
+    let started = std::time::Instant::now();
+    loop {
+        if is_direct_lan(conn) {
+            return true;
+        }
+        if started.elapsed() >= DIRECT_WAIT {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// Serve one friend's connection (already accepted, `seed::ALPN`).
 pub async fn serve(conn: iroh::endpoint::Connection, state: Arc<Mutex<AppState>>) {
     let remote = crate::crews::node_id_hex(&conn.remote_id());
@@ -174,7 +199,7 @@ pub async fn serve(conn: iroh::endpoint::Connection, state: Arc<Mutex<AppState>>
         conn.close(1u32.into(), b"not in this room");
         return;
     };
-    if !is_direct_lan(&conn) {
+    if !settles_direct_lan(&conn).await {
         conn.close(2u32.into(), b"not a direct LAN path");
         return;
     }
@@ -231,12 +256,7 @@ async fn serve_request(s: &mut PeerStream, state: &Arc<Mutex<AppState>>, remote:
             let Ok(_upload) = uploads.try_acquire_owned() else {
                 return protocol::send_message(s, &Message::Error { message: "busy".into() }).await;
             };
-            // A friend that stops reading would hold the upload slot (and
-            // with it every other friend's uploads) for ever.
-            match tokio::time::timeout(transfer_deadline(size), send_file(s, &base, &rel, &hash, size)).await {
-                Ok(r) => r,
-                Err(_) => Err("too slow".to_string()),
-            }
+            send_file(s, &base, &rel, &hash, size).await
         }
         _ => unreachable!("checked above"),
     }
@@ -253,7 +273,13 @@ async fn send_file(s: &mut PeerStream, base: &str, rel: &str, hash: &str, size: 
     let md = tokio::fs::symlink_metadata(&path).await.ok().filter(|m| m.file_type().is_file() && m.len() == size);
     let Some(_) = md else { return protocol::send_message(s, &Message::Error { message: "missing".into() }).await };
     let mut file = tokio::fs::File::open(&path).await.map_err(|e| e.to_string())?;
-    protocol::send_message(s, &Message::FileHeader { path: hash.to_string(), size, hash: hash.to_string() }).await?;
+    // Every write bounded: a friend that stops reading would otherwise hold
+    // the upload slot (and with it every other friend's uploads) for ever.
+    // The upload limit's pacing is outside these waits.
+    async fn send(s: &mut PeerStream, m: &Message) -> Result<(), String> {
+        tokio::time::timeout(SEND_STALL, protocol::send_message(s, m)).await.map_err(|_| "stopped reading".to_string())?
+    }
+    send(s, &Message::FileHeader { path: hash.to_string(), size, hash: hash.to_string() }).await?;
     let mut buf = vec![0u8; CHUNK];
     let mut offset = 0u64;
     while offset < size {
@@ -264,10 +290,10 @@ async fn send_file(s: &mut PeerStream, base: &str, rel: &str, hash: &str, size: 
         }
         crate::network::limiter::before_send(n as u64).await;
         let data = base64::engine::general_purpose::STANDARD.encode(&buf[..n]);
-        protocol::send_message(s, &Message::FileChunk { data, offset, compressed: false }).await?;
+        send(s, &Message::FileChunk { data, offset, compressed: false }).await?;
         offset += n as u64;
     }
-    protocol::send_message(s, &Message::FileComplete { path: hash.to_string() }).await
+    send(s, &Message::FileComplete { path: hash.to_string() }).await
 }
 
 /// Why a friend didn't deliver a file.
@@ -346,7 +372,7 @@ impl SeedSession {
             .await
             .map_err(|_| fail("timed out"))?
             .map_err(|e| fail(e.to_string()))?;
-        if !is_direct_lan(&conn) {
+        if !settles_direct_lan(&conn).await {
             conn.close(2u32.into(), b"not a direct LAN path");
             return Err(fail("not a direct LAN path"));
         }
@@ -433,8 +459,8 @@ impl SeedSession {
     }
 
     /// Get `hash` from `node` into `tmp_path`, checked like any download.
-    /// Bounded by `transfer_deadline`, and Cancel stops it at once (the
-    /// host path then sees the cancel too).
+    /// Cut off when it stops moving (`RECEIVE_LIMITS`), and Cancel stops it
+    /// at once (`receive_file` then ends the file).
     pub async fn fetch(&self, node: &str, hash: &str, size: u64, tmp_path: &std::path::Path, label: &str) -> Result<(), FetchError> {
         let file = seed::prefix(hash).unwrap_or(0);
         let cancelled = async {
@@ -444,7 +470,6 @@ impl SeedSession {
         };
         let result = tokio::select! {
             r = self.fetch_inner(node, hash, size, tmp_path, label) => r,
-            _ = tokio::time::sleep(transfer_deadline(size)) => Err(fail("too slow")),
             _ = cancelled => Err(fail("cancelled")),
         };
         match &result {
@@ -473,7 +498,7 @@ impl SeedSession {
             Message::Error { message } => return Err(FetchError { busy: message == "busy", message }),
             _ => return Err(fail("unexpected answer")),
         }
-        crate::network::transfer::receive_file_body(&mut s, tmp_path, size, hash, label).await.map_err(|(e, _)| fail(e))
+        crate::network::transfer::receive_file_body_limited(&mut s, tmp_path, size, hash, label, Some(RECEIVE_LIMITS)).await.map_err(|(e, _)| fail(e))
     }
 }
 

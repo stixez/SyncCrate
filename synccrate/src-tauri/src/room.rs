@@ -182,6 +182,8 @@ impl HostRoom {
     pub fn snapshot(&self, peers: &[(String, String)], sending: &HashMap<String, Sending>, party: bool, now_ms: u64) -> Vec<RoomMember> {
         // A seed id two friends claim belongs to neither: one of them would
         // be posing as the other (ids are only claims on a LAN connection).
+        // So a member can switch off another's passing-on by claiming its
+        // id; the cost is only that those files come from the host.
         let mut claims: HashMap<&str, usize> = HashMap::new();
         for (id, _) in peers {
             if let Some(s) = self.entries.get(id).and_then(|e| e.seed.as_ref()) {
