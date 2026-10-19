@@ -77,3 +77,35 @@ async fn an_older_host_is_reported_not_asked_tcp() {
     assert_eq!(report.host, HostCc::Unsupported);
     assert!(report.items[0].from_host.is_empty() && report.items[0].used.is_empty());
 }
+
+#[tokio::test]
+async fn cc_the_host_adds_after_you_join_is_still_planned_tcp() {
+    let _g = e2e_guard().await;
+    let host_dir = temp_dir("traycc-late-host");
+    let client_dir = temp_dir("traycc-late-client");
+    write_file(&host_dir, "Mods/unrelated.package", &package(&[(T_CASP, 0x9000_0000_0000_0001, vec![2; 64], false)]));
+    write_household(&client_dir);
+
+    let host_state = make_state("sims4", &host_dir);
+    set_host(&host_state, "Host").await;
+    crate::commands::files::scan_files_inner(&host_state, None, true).await.unwrap();
+    let port = start_tcp_host(host_state.clone()).await;
+    let client_state = make_state("sims4", &client_dir);
+    crate::commands::files::scan_files_inner(&client_state, None, true).await.unwrap();
+    let peer_id = new_peer_id();
+    mark_pending_client(&client_state, &peer_id).await;
+    connect_client_tcp(client_state.clone(), port, &peer_id).await.expect("connect");
+    let first = check_tray_cc_inner(&client_state, None, false).await.expect("check");
+    assert!(first.items[0].from_host.is_empty());
+
+    let hair = package(&[(T_CASP, HAIR, vec![1; 64], false)]);
+    write_file(&host_dir, "Mods/hair.package", &hair);
+    crate::commands::files::scan_files_inner(&host_state, None, true).await.unwrap();
+    let again = check_tray_cc_inner(&client_state, None, true).await.expect("check again");
+    assert_eq!(again.items[0].from_host, ["Mods/hair.package"]);
+
+    let plan = plan_tray_cc_inner(&client_state, vec![again.items[0].key.clone()], None).await.expect("plan");
+    assert_eq!(plan.actions.len(), 1, "planned from a fresh host file list");
+    run_sync_now(&client_state).await.expect("sync");
+    assert_eq!(read_file(&client_dir, "Mods/hair.package"), hair);
+}

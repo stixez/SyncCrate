@@ -435,6 +435,9 @@ pub struct AppState {
     pub tray_cc_available: bool,
     /// Client: the host's CC index, fetched when the Tray gallery first asks.
     pub host_cc_index: Option<Arc<crate::sims_tray::CcIndex>>,
+    /// Client: why the last fetch failed. Kept until "Check again", so a
+    /// rescan doesn't ask a slow host again (it holds the stream meanwhile).
+    pub host_cc_error: Option<String>,
     /// Client: the host takes part in save handoff (`crate::handoff`).
     pub handoff_available: bool,
     /// Client: the host's node id is proven (we dialled it over iroh).
@@ -559,6 +562,7 @@ impl Default for AppState {
             offers_available: false,
             tray_cc_available: false,
             host_cc_index: None,
+            host_cc_error: None,
             handoff_available: false,
             host_proven: false,
             handoff_in: HashMap::new(),

@@ -63,11 +63,6 @@ fn key_of(g: &TrayGroup) -> String {
     format!("{:016x}", g.instance)
 }
 
-fn is_package(path: &str) -> bool {
-    let l = path.to_ascii_lowercase();
-    l.ends_with(".package") || l.ends_with(".package.disabled")
-}
-
 /// A regular file of at most `max` bytes (never a link: Tray and Mods come
 /// from friends).
 fn read_capped(path: &Path, max: u64) -> Option<Vec<u8>> {
@@ -88,7 +83,7 @@ async fn sims4_files(state: &Arc<Mutex<AppState>>) -> Result<Option<(String, Vec
     for f in s.local_manifest.files.values() {
         if f.relative_path.starts_with(TRAY) {
             tray.push(f.clone());
-        } else if f.relative_path.starts_with(MODS) && is_package(&f.relative_path) {
+        } else if f.relative_path.starts_with(MODS) && crate::mod_meta::is_package(&f.relative_path) {
             mods.push(f.clone());
         }
     }
@@ -111,12 +106,7 @@ fn items(base: &str, tray: &[FileInfo]) -> Vec<TrayItemView> {
             Some(TrayItemView {
                 key: key_of(&g),
                 // The file name has the kind too, for an item whose metadata doesn't.
-                kind: meta.kind.or(match g.item_type {
-                    1 => Some(TrayKind::Household),
-                    2 => Some(TrayKind::Lot),
-                    3 => Some(TrayKind::Room),
-                    _ => None,
-                }),
+                kind: meta.kind.or(TrayKind::from_type(g.item_type.into())),
                 name: meta.name,
                 description: meta.description,
                 files,
@@ -140,10 +130,25 @@ pub async fn list_tray_items(state: tauri::State<'_, Arc<Mutex<AppState>>>) -> R
 /// decode (see `sims_tray::decode_thumbnail`).
 #[tauri::command]
 pub async fn get_tray_thumbnail(state: tauri::State<'_, Arc<Mutex<AppState>>>, key: String) -> Result<Option<String>, String> {
-    let Some((base, tray, _)) = sims4_files(state.inner()).await? else { return Ok(None) };
+    // One call per card as it scrolls in: only this item's few files, not
+    // the whole Tray (and no Mods) copied under the AppState lock.
+    let (base, paths) = {
+        let s = state.lock().await;
+        if s.active_game != SIMS4 || key.len() != 16 {
+            return Ok(None);
+        }
+        let marker = format!("!0x{key}.").to_ascii_lowercase();
+        let paths: Vec<String> = s
+            .local_manifest
+            .files
+            .keys()
+            .filter(|p| p.starts_with(TRAY) && p.to_ascii_lowercase().contains(&marker))
+            .cloned()
+            .collect();
+        (s.active_game_path()?, paths)
+    };
     tokio::task::spawn_blocking(move || {
         use base64::Engine as _;
-        let paths: Vec<String> = tray.into_iter().map(|f| f.relative_path).collect();
         let g = sims_tray::group(&paths).into_iter().find(|g| key_of(g) == key)?;
         g.thumbs.iter().find_map(|t| {
             let bytes = read_capped(&crate::utils::safe_join(&base, t).ok()?, sims_tray::MAX_THUMBNAIL_BYTES)?;
@@ -162,7 +167,7 @@ fn local_index(base: &str, files: &[FileInfo]) -> CcIndex {
         .par_iter()
         .filter_map(|f| {
             let path = crate::utils::safe_join(base, &f.relative_path).ok()?;
-            Some((f.relative_path.clone(), crate::mod_meta::package_cc_ids(&path)))
+            Some((f.relative_path.clone(), crate::mod_meta::package_cc_ids(&path).to_vec()))
         })
         .collect();
     CcIndex::from_files(ids)
@@ -217,7 +222,8 @@ pub(crate) fn match_item(key: String, data: &[Vec<u8>], local: &CcIndex, host: O
 }
 
 /// The host's index: cached for the session, fetched on first use or when
-/// `refresh` asks.
+/// `refresh` asks. A failure is cached too: the request holds the stream
+/// (chat, the next sync) for up to its timeout, so only "Check again" retries.
 async fn host_index(state: &Arc<Mutex<AppState>>, refresh: bool) -> (HostCc, Option<Arc<CcIndex>>) {
     let peer_id = {
         let s = state.lock().await;
@@ -228,18 +234,30 @@ async fn host_index(state: &Arc<Mutex<AppState>>, refresh: bool) -> (HostCc, Opt
         if !s.tray_cc_available {
             return (HostCc::Unsupported, None);
         }
-        if let (Some(index), false) = (&s.host_cc_index, refresh) {
-            return (HostCc::Checked { files: index.files.len() }, Some(index.clone()));
+        if !refresh {
+            if let Some(index) = &s.host_cc_index {
+                return (HostCc::Checked { files: index.files.len() }, Some(index.clone()));
+            }
+            if let Some(message) = &s.host_cc_error {
+                return (HostCc::Failed { message: message.clone() }, None);
+            }
         }
         peer_id
     };
     match crate::network::transfer::request_cc_index(state, &peer_id).await {
         Ok(files) => {
             let index = Arc::new(tokio::task::spawn_blocking(move || CcIndex::decode(files)).await.unwrap_or_default());
-            state.lock().await.host_cc_index = Some(index.clone());
+            let mut s = state.lock().await;
+            s.host_cc_index = Some(index.clone());
+            s.host_cc_error = None;
             (HostCc::Checked { files: index.files.len() }, Some(index))
         }
-        Err(message) => (HostCc::Failed { message }, None),
+        Err(message) => {
+            let mut s = state.lock().await;
+            s.host_cc_index = None;
+            s.host_cc_error = Some(message.clone());
+            (HostCc::Failed { message }, None)
+        }
     }
 }
 
@@ -289,15 +307,26 @@ pub(crate) async fn plan_tray_cc_inner(state: &Arc<Mutex<AppState>>, keys: Vec<S
     if wanted.is_empty() {
         return Err("The host has no CC these items are missing.".to_string());
     }
-    let files = {
+    // The CC list can be newer than the file list from when we joined ("Check
+    // again" after the host added CC): without a fresh one, those files fell
+    // out of the plan without a word.
+    let id = state.lock().await.resolve_peer_id(peer_id.clone())?;
+    crate::network::transfer::refresh_remote_manifest(state, &id).await?;
+    let (files, gone) = {
         let s = state.lock().await;
-        let id = s.resolve_peer_id(peer_id.clone())?;
-        let remote = s.connections.get(&id).and_then(|c| c.remote_manifest.as_ref()).ok_or("No remote manifest available. Connect to a host first.")?;
-        wanted
-            .iter()
-            .filter_map(|p| remote.files.get(p))
-            .map(|f| crate::state::PackFile { relative_path: f.relative_path.clone(), size: f.size, hash: f.hash.clone(), url: None, label: None })
-            .collect::<Vec<_>>()
+        let conn = s.connections.get(&id).ok_or("Peer disconnected")?;
+        let remote = conn.remote_manifest.as_ref().ok_or("No remote manifest available. Connect to a host first.")?;
+        let (mut files, mut gone) = (Vec::new(), Vec::new());
+        for p in &wanted {
+            // Files the host shares only as a link go in too: the pack plan
+            // turns them into "get it from the creator".
+            let found = remote.files.get(p).map(|f| (f.size, f.hash.clone())).or_else(|| conn.remote_links.iter().find(|l| &l.path == p).map(|l| (l.size, l.hash.clone())));
+            match found {
+                Some((size, hash)) => files.push(crate::state::PackFile { relative_path: p.clone(), size, hash, url: None, label: None }),
+                None => gone.push(p.clone()),
+            }
+        }
+        (files, gone)
     };
     let pack = crate::state::ModPack {
         format_version: crate::commands::modpack::FORMAT_VERSION,
@@ -311,7 +340,16 @@ pub(crate) async fn plan_tray_cc_inner(state: &Arc<Mutex<AppState>>, keys: Vec<S
         join: None,
         files,
     };
-    crate::commands::modpack::compute_pack_sync_plan_inner(state, peer_id, pack).await
+    let mut plan = crate::commands::modpack::compute_pack_sync_plan_inner(state, Some(id.clone()), pack).await?;
+    if !gone.is_empty() {
+        // The host stopped sharing these since its CC list: say so, like the
+        // pack plan does for files a host doesn't have.
+        plan.pack_unavailable.extend(gone);
+        if let Some(stored) = state.lock().await.connections.get_mut(&id).and_then(|c| c.sync_plan.as_mut()) {
+            stored.pack_unavailable = plan.pack_unavailable.clone();
+        }
+    }
+    Ok(plan)
 }
 
 #[cfg(test)]

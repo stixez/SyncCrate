@@ -1427,6 +1427,7 @@ pub(crate) async fn run_client_session(
         app_state.handoff_available = host_chat.2;
         app_state.tray_cc_available = host_chat.3;
         app_state.host_cc_index = None;
+        app_state.host_cc_error = None;
         app_state.host_proven = dialled_node.is_some();
         app_state.offer_out = None;
     }

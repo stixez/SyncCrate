@@ -83,8 +83,11 @@ function Card({ item, cc, checking, selected, onSelect }: { item: TrayItem; cc?:
   );
 }
 
-function hostLine(host: HostCc | null): { tone: "info" | "warn"; title: string; body?: string } | null {
-  if (!host || host === "none") return { tone: "info", title: "Join a host to see which missing CC they can send you.", body: "Without a host, this shows the CC from your own Mods folder that each item uses." };
+function hostLine(host: HostCc | null, hosting: boolean): { tone: "info" | "warn"; title: string; body?: string } | null {
+  // Null: the first check is still running (it can wait on the host).
+  if (!host) return null;
+  if (host === "none" && hosting) return { tone: "info", title: "You're hosting: friends who join can get the CC their Tray items are missing from you.", body: "Here you see the CC from your own Mods folder that each item uses." };
+  if (host === "none") return { tone: "info", title: "Join a host to see which missing CC they can send you.", body: "Without a host, this shows the CC from your own Mods folder that each item uses." };
   if (host === "unsupported") return { tone: "warn", title: "The host's SyncCrate is too old to check Tray items.", body: "Ask them to update to 0.9 or newer." };
   if ("failed" in host) return { tone: "warn", title: "Couldn't get the host's CC list.", body: host.failed.message };
   return null;
@@ -111,33 +114,46 @@ export default function TrayGallery() {
   const [query, setQuery] = useState("");
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const isClient = session?.session_type === "Client";
+  const isHost = session?.session_type === "Host";
+  // Checks overlap (a rescan lands while "Check again" runs): only the
+  // newest one's answer counts, and only it stops the spinner.
+  const checkSeq = useRef(0);
 
   const check = async (refreshHost: boolean) => {
+    const seq = ++checkSeq.current;
     setChecking(true);
     try {
       const report = await cmd.checkTrayCc(null, refreshHost);
+      if (seq !== checkSeq.current) return;
       setCc(new Map(report.items.map((i) => [i.key, i])));
       setHost(report.host);
     } catch (e) {
-      toastError(`Couldn't check the CC: ${friendlyError(e)}`);
+      if (seq === checkSeq.current) toastError(`Couldn't check the CC: ${friendlyError(e)}`);
     } finally {
-      setChecking(false);
+      if (seq === checkSeq.current) setChecking(false);
     }
   };
 
-  // Rescans hand over a new manifest; same files keep the same object.
+  // Rescans hand over a new manifest (same files keep the same object). A
+  // sync rescans several times in a row, and each check re-reads every Tray
+  // item, so wait for them to settle.
   useEffect(() => {
     let cancelled = false;
-    cmd
-      .listTrayItems()
-      .then((list) => {
-        if (cancelled) return;
-        setItems(list);
-        if (list.length) check(false);
-      })
-      .catch((e) => !cancelled && (setItems([]), toastError(`Couldn't read the Tray folder: ${friendlyError(e)}`)));
+    const t = setTimeout(
+      () =>
+        cmd
+          .listTrayItems()
+          .then((list) => {
+            if (cancelled) return;
+            setItems(list);
+            if (list.length) check(false);
+          })
+          .catch((e) => !cancelled && (setItems([]), toastError(`Couldn't read the Tray folder: ${friendlyError(e)}`))),
+      items === null ? 0 : 1500,
+    );
     return () => {
       cancelled = true;
+      clearTimeout(t);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [manifest, isClient]);
@@ -166,7 +182,7 @@ export default function TrayGallery() {
     }
   };
 
-  const banner = hostLine(host);
+  const banner = hostLine(host, isHost);
 
   return (
     <div className="space-y-5">

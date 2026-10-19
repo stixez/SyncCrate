@@ -47,7 +47,7 @@ pub enum TrayKind {
 
 impl TrayKind {
     /// The `.trayitem` type (in its file name and its metadata).
-    fn from_type(t: u64) -> Option<Self> {
+    pub(crate) fn from_type(t: u64) -> Option<Self> {
         match t {
             1 => Some(Self::Household),
             2 => Some(Self::Lot),
@@ -140,13 +140,14 @@ fn varint(b: &[u8], mut p: usize) -> Option<(u64, usize)> {
 }
 
 /// A `.trayitem`: 8-byte header (zero, length), then a protobuf whose
-/// field 2 is the kind, 4 the name and 5 the description.
+/// field 2 is the kind, 4 the name and 5 the description. Protobuf leaves
+/// empty strings out, so an unnamed item has no field 4 at all: any message
+/// that parses counts.
 pub fn read_item_meta(b: &[u8]) -> Option<ItemMeta> {
     let len = u32::from_le_bytes(b.get(4..8)?.try_into().ok()?) as usize;
     let end = 8usize.checked_add(len)?.min(b.len());
     let mut p = 8;
     let mut meta = ItemMeta { kind: None, name: String::new(), description: String::new() };
-    let mut seen_name = false;
     while p < end {
         let (key, q) = varint(b, p)?;
         p = q;
@@ -168,10 +169,7 @@ pub fn read_item_meta(b: &[u8]) -> Option<ItemMeta> {
                 // Shown in the UI; the game caps these far lower.
                 let text = || String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]).trim().to_string();
                 match key >> 3 {
-                    4 => {
-                        meta.name = text();
-                        seen_name = true;
-                    }
+                    4 => meta.name = text(),
                     5 => meta.description = text(),
                     _ => {}
                 }
@@ -180,7 +178,7 @@ pub fn read_item_meta(b: &[u8]) -> Option<ItemMeta> {
             _ => return None,
         }
     }
-    seen_name.then_some(meta)
+    Some(meta)
 }
 
 /// The JPEG inside a Tray thumbnail, or None if it doesn't decode to one
@@ -242,20 +240,17 @@ impl CcIndex {
         let mut index = Self::default();
         let mut total = 0usize;
         for (path, ids) in files {
-            if ids.is_empty() {
+            let mut ids: Vec<u64> = ids.into_iter().filter(|&id| id >= MIN_CC_ID).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            total += ids.len();
+            if ids.is_empty() || total > MAX_INDEX_IDS {
                 continue;
             }
             let n = index.files.len() as u32;
             index.files.push(path);
-            for id in ids.into_iter().filter(|&id| id >= MIN_CC_ID) {
-                total += 1;
-                if total > MAX_INDEX_IDS {
-                    return index;
-                }
-                let at = index.by_id.entry(id).or_default();
-                if at.last() != Some(&n) {
-                    at.push(n);
-                }
+            for id in ids {
+                index.by_id.entry(id).or_default().push(n);
             }
         }
         index
@@ -376,6 +371,9 @@ pub(crate) mod tests {
         assert_eq!(read_item_meta(&trayitem(9, "X", "")).unwrap().kind, None);
         assert_eq!(read_item_meta(b"\0\0\0\0\xff\xff\xff\xff\x22\x40"), None, "length past the end");
         assert_eq!(read_item_meta(&[]), None);
+        // An unnamed item: the game leaves the empty name out entirely.
+        let unnamed = [0, 0, 0, 0, 2, 0, 0, 0, 0x10, 3];
+        assert_eq!(read_item_meta(&unnamed), Some(ItemMeta { kind: Some(TrayKind::Room), name: String::new(), description: String::new() }));
     }
 
     #[test]
@@ -411,7 +409,8 @@ pub(crate) mod tests {
         let index = CcIndex::from_files([
             ("Mods/a.package".to_string(), vec![a, b]),
             ("Mods/empty.package".to_string(), vec![]),
-            ("Mods/b.package".to_string(), vec![b, 7]),
+            ("Mods/b.package".to_string(), vec![b, 7, b]),
+            ("Mods/only_short_ids.package".to_string(), vec![7]),
         ]);
         assert_eq!(index.files, ["Mods/a.package", "Mods/b.package"]);
         let mut wire = index.encode();

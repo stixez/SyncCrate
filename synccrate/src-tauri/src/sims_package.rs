@@ -90,7 +90,8 @@ pub struct PackageInfo {
     pub sims3: bool,
     /// Sorted, deduplicated instances of its CAS parts and objects (Sims 4
     /// only, 64-bit ones only: `sims_tray::MIN_CC_ID`).
-    pub cc_ids: Vec<u64>,
+    /// Shared: the package cache hands out clones on every lookup.
+    pub cc_ids: std::sync::Arc<[u64]>,
 }
 
 fn u16_at(b: &[u8], p: usize) -> Option<u16> {
@@ -302,7 +303,7 @@ pub fn read_package<R: Read + Seek>(r: &mut R, file_len: u64, max_thumb: u32) ->
             .collect();
         ids.sort_unstable();
         ids.dedup();
-        info.cc_ids = ids;
+        info.cc_ids = ids.into();
     }
     // The largest thumbnail that fits: merged packages hold one per item and
     // size, and the big ones look best in the details panel.
@@ -577,6 +578,6 @@ pub(crate) mod tests {
             (T_STBL, 0x9000_0000_0000_0001, stbl(&[]), false),
         ]);
         let info = read_package(&mut Cursor::new(&pkg), pkg.len() as u64, 1 << 20).unwrap();
-        assert_eq!(info.cc_ids, vec![0x0852_54E6_CDD8_C3DA, big]);
+        assert_eq!(&*info.cc_ids, [0x0852_54E6_CDD8_C3DA, big]);
     }
 }
