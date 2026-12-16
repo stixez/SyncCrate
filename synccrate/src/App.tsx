@@ -14,6 +14,7 @@ const ActivityLog = lazy(() => import("./components/ActivityLog"));
 const Settings = lazy(() => import("./components/Settings"));
 const GameBrowser = lazy(() => import("./components/GameBrowser"));
 const Guide = lazy(() => import("./components/Guide"));
+const ReleaseNotes = lazy(() => import("./components/ReleaseNotes"));
 import WelcomeScreen, { isOnboardingComplete } from "./components/WelcomeScreen";
 import DropZoneOverlay from "./components/DropZoneOverlay";
 import InstallResultsModal from "./components/InstallResultsModal";
@@ -42,6 +43,7 @@ import { plural } from "./lib/utils";
 import { gameLabel } from "./lib/games";
 import { toast } from "sonner";
 import { check } from "@tauri-apps/plugin-updater";
+import { updateSummary } from "./lib/releaseNotes";
 import { relaunch } from "@tauri-apps/plugin-process";
 import * as cmd from "./lib/commands";
 
@@ -151,6 +153,10 @@ function App() {
         const update = await check();
         if (update) {
           toast(`Update v${update.version} available`, {
+            description: (() => {
+              const brings = updateSummary(update.body);
+              return brings ? <span className="whitespace-pre-line">{brings}</span> : undefined;
+            })(),
             duration: Infinity,
             action: {
               label: "Update Now",
@@ -194,10 +200,15 @@ function App() {
           content_types: [
             { id: "mods", label: "Mods", icon: "package", color: "text-green-400", folder: "mods", extensions: ["jar"], file_type: "Mod", syncable: true },
             { id: "saves", label: "Worlds", icon: "globe", color: "text-status-green", folder: "saves", extensions: [], file_type: "Save", syncable: true },
-            { id: "resourcepacks", label: "Resource Packs", icon: "palette", color: "text-purple-400", folder: "resourcepacks", extensions: ["zip"], file_type: "ResourcePack", syncable: true },
-            { id: "shaderpacks", label: "Shader Packs", icon: "sun", color: "text-sky-400", folder: "shaderpacks", extensions: ["zip"], file_type: "ShaderPack", syncable: true },
+            { id: "resourcepacks", label: "Resource Packs", icon: "palette", color: "text-purple-400", folder: "resourcepacks", extensions: [], install_extensions: ["zip"], file_type: "ResourcePack", syncable: true },
+            { id: "shaderpacks", label: "Shader Packs", icon: "sun", color: "text-sky-400", folder: "shaderpacks", extensions: [], install_extensions: ["zip"], file_type: "ShaderPack", syncable: true },
+            { id: "config", label: "Mod Configs", icon: "settings", color: "text-txt-dim", folder: "config", extensions: [], file_type: "Config", syncable: true },
+            { id: "defaultconfigs", label: "Default Configs", icon: "settings", color: "text-txt-dim", folder: "defaultconfigs", extensions: [], file_type: "DefaultConfig", syncable: true },
+            { id: "datapacks", label: "Global Data Packs", icon: "boxes", color: "text-amber", folder: "datapacks", extensions: [], file_type: "DataPack", syncable: true },
+            { id: "kubejs", label: "KubeJS Scripts", icon: "sparkles", color: "text-pink-400", folder: "kubejs", extensions: [], file_type: "KubeJS", syncable: true },
+            { id: "scripts", label: "CraftTweaker Scripts", icon: "sparkles", color: "text-blue-400", folder: "scripts", extensions: [], file_type: "CraftTweaker", syncable: true },
           ],
-          dangerous_script_extensions: ["jar"],
+          dangerous_script_extensions: ["jar", "js", "zs"],
           curseforge: { game: "minecraft_java" },
         },
         {
@@ -253,6 +264,7 @@ function App() {
         useAppStore.setState({ selectedGame: null, myLibrary: [] });
       }
       if (q.has("light")) useAppStore.getState().setTheme("light");
+      if (q.has("feedback")) useAppStore.setState({ feedbackPrompt: true });
       // &big: ~8,000 synthetic CC files to exercise the virtual content list.
       if (q.has("big")) {
         const big = bigSims4Demo();
@@ -288,6 +300,10 @@ function App() {
           else state.setManifest({ files: {}, generated_at: Math.floor(Date.now() / 1000) });
         }
       });
+      // &game=minecraft_java opens that game (with &page, on that page). After
+      // the subscription above, so the game gets its demo files.
+      const demoGame = q.get("game");
+      if (demoGame) useAppStore.getState().navigateToGame(demoGame, (demoPage ?? undefined) as any);
 
     } else {
       init();
@@ -391,6 +407,8 @@ function App() {
         return <Settings />;
       case "guide":
         return <Guide />;
+      case "release-notes":
+        return <ReleaseNotes />;
       case "game-browser":
         return <GameBrowser />;
     }

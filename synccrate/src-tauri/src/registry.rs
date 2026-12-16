@@ -190,6 +190,17 @@ pub struct ContentType {
     pub folder: String,
     #[serde(default)]
     pub extensions: Vec<String>,
+    /// Extensions a dropped file is installed here by when `extensions` is
+    /// `[]` (any file). Minecraft packs sync unpacked folders too, but a
+    /// dropped `.zip` must still land in `resourcepacks`, not be refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub install_extensions: Vec<String>,
+    /// Blocklisted extensions (`utils::DANGEROUS_EXTENSIONS`) a friend may
+    /// still receive inside this folder: KubeJS scripts are `.js`, which
+    /// Windows runs on double-click, so it's blocked everywhere else. A test
+    /// pins the only allowed use.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_blocked_extensions: Vec<String>,
     /// Default file_type string for files in this folder.
     pub file_type: String,
     /// Map specific extensions to different file_type values within this folder.
@@ -233,11 +244,24 @@ pub struct ContentType {
     /// Where this content lives when it isn't inside the game's folder
     /// (Valheim worlds, Stardew saves: the user's AppData or ~/.config).
     /// Candidates, tried in order (`%VAR%` and `~` expand; one per OS
-    /// usually); the first folder that exists wins, and `folder` is then
+    /// usually); of the folders that exist, the one used most recently wins
+    /// (`utils::resolve_roots`), and `folder` is then
     /// relative to it. Its files' paths start with `@<id>/` (`root_prefix`),
     /// which `utils::safe_join` resolves: a game only ever had one folder.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roots: Vec<String>,
+    /// Only these file names (case-insensitive) belong to this type, when
+    /// set: the folder also holds files that must not sync (Bethesda's
+    /// `%LOCALAPPDATA%/<game>` has `ContentCatalog.txt`, the paid Creations
+    /// someone owns, next to `Plugins.txt`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include_files: Vec<String>,
+    /// Save handoff with `save_unit_depth` 0: rotating autosaves named
+    /// `<save><suffix><n>` belong to `<save>` (Satisfactory's `_autosave_`),
+    /// so taking a save brings its newest autosave. Only where set: in other
+    /// games a save someone named `Base_autosave_2` is a save of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autosave_suffix: Option<String>,
 }
 
 /// Hello/Welcome feature: this app understands `@<id>/` paths (content
@@ -479,6 +503,24 @@ mod tests {
         let stardew = registry.games.iter().find(|g| g.id == "stardew_valley").unwrap();
         assert_eq!(crate::handoff::unit_of(&stardew.content_types, "@saves/Farm_123/Farm_123").as_deref(), Some("saves/Farm_123"));
         assert!(stardew.handoff_note.is_some());
+        // Saves in each player's own account folder (`utils::ACCOUNT_FOLDER`).
+        let unit = |id: &str, path: &str| {
+            let g = registry.games.iter().find(|g| g.id == id).unwrap_or_else(|| panic!("{id}"));
+            crate::handoff::unit_of(&g.content_types, path)
+        };
+        assert_eq!(unit("satisfactory", "@saves/MyFactory_autosave_1.sav").as_deref(), Some("saves/MyFactory"));
+        // Blueprints sit in one folder per session, next to the account folders, outside any save.
+        let sf = registry.games.iter().find(|g| g.id == "satisfactory").unwrap();
+        assert!(crate::sync::diff::path_accepted_by(&sf.content_types, "@blueprints/MyFactory/Smelter Row.sbp"));
+        assert!(crate::sync::diff::path_accepted_by(&sf.content_types, "@blueprints/MyFactory/Smelter Row.sbpcfg"));
+        assert_eq!(unit("satisfactory", "@blueprints/MyFactory/Smelter Row.sbp"), None);
+        assert_eq!(unit("v_rising", "@saves/v4/3f2a/AutoSave_120.save.gz").as_deref(), Some("saves/v4/3f2a"));
+        assert_eq!(unit("v_rising", "@saves/v4/3f2a/ServerHostSettings.json").as_deref(), Some("saves/v4/3f2a"));
+        assert_ne!(unit("v_rising", "@saves/v4/3f2a/x"), unit("v_rising", "@saves/v4/9c1b/x"), "two worlds stay apart");
+        // Worlds with Steam Cloud off are their own folder, so both kinds are seen.
+        assert_eq!(unit("v_rising", "@local_saves/v4/3f2a/AutoSave_1.save.gz").as_deref(), Some("local_saves/v4/3f2a"));
+        assert_eq!(unit("abiotic_factor", "@worlds/Worlds/Cascade/PlayerData/Player_76561198000000001.sav").as_deref(), Some("worlds/Cascade"));
+        assert!(crate::sync::diff::content_type_for(&registry.games.iter().find(|g| g.id == "abiotic_factor").unwrap().content_types, "@worlds/Settings.sav").is_none(), "per-player files next to Worlds stay local");
     }
 
     #[test]
@@ -595,8 +637,8 @@ mod tests {
     fn registry_includes_expanded_game_catalog() {
         let registry = load_registry();
         assert!(
-            registry.games.len() >= 124,
-            "expected at least 124 games, found {}",
+            registry.games.len() >= 129,
+            "expected at least 129 games, found {}",
             registry.games.len()
         );
 
@@ -717,7 +759,7 @@ mod tests {
         // Extensions are compared lower-cased on every side.
         for g in &registry.games {
             for c in &g.content_types {
-                for e in &c.extensions {
+                for e in c.extensions.iter().chain(&c.install_extensions).chain(&c.allow_blocked_extensions) {
                     assert!(!e.starts_with('.'), "{}/{}: extension {e} without the dot", g.id, c.id);
                 }
             }
@@ -728,6 +770,225 @@ mod tests {
             assert_eq!(g.steam_workshop_app_id, expected, "{}", g.id);
         }
         assert!(get("rimworld").steam_workshop_app_id.is_some(), "RimWorld mods are mostly Workshop");
+    }
+
+    /// Save folders and launch exes from the games' own Steam configs (cloud
+    /// save roots and launch options, checked 2026-10-29), so they don't regress.
+    #[test]
+    fn steam_config_facts_stay_fixed() {
+        let registry = load_registry();
+        let get = |id: &str| registry.games.iter().find(|g| g.id == id).unwrap_or_else(|| panic!("{id}"));
+        let ct = |id: &str, ct: &str| get(id).content_types.iter().find(|c| c.id == ct).cloned().unwrap_or_else(|| panic!("{id}/{ct}"));
+        for (id, root) in [
+            ("skyrim_se", "%DOCUMENTS%/My Games/Skyrim Special Edition/Saves"),
+            ("fallout4", "%DOCUMENTS%/My Games/Fallout4/Saves"),
+            ("witcher3", "%DOCUMENTS%/The Witcher 3/gamesaves"),
+            ("cyberpunk2077", "%USERPROFILE%/Saved Games/CD Projekt Red/Cyberpunk 2077"),
+            ("kingdom_come_deliverance_2", "%USERPROFILE%/Saved Games/kingdomcome2/saves"),
+            // Steam Cloud: SaveGames/{64BitSteamID}; each PC's own id (`ACCOUNT_FOLDER`).
+            ("satisfactory", "%LOCALAPPDATA%/FactoryGame/Saved/SaveGames/{account}"),
+            ("v_rising", "%USERPROFILE%/AppData/LocalLow/Stunlock Studios/VRising/CloudSaves/{account}"),
+        ] {
+            assert_eq!(ct(id, "saves").roots.first().map(String::as_str), Some(root), "{id}");
+        }
+        assert_eq!(ct("abiotic_factor", "worlds").roots, vec!["%LOCALAPPDATA%/AbioticFactor/Saved/SaveGames/{account}"]);
+        assert_eq!(ct("abiotic_factor", "worlds").folder, "Worlds");
+        // Celeste saves next to the game only on Windows.
+        assert_eq!(ct("celeste", "saves").folder, "Saves");
+        assert!(ct("celeste", "user_saves").roots.iter().any(|r| r == "~/.local/share/Celeste/Saves"));
+        // Steam Cloud keeps truck sim profiles in steam_profiles.
+        for id in ["ets2", "american_truck_simulator"] {
+            assert_eq!(ct(id, "steam_profiles").folder, "steam_profiles", "{id}");
+        }
+        // Steam installs Heroes III as the HD Edition; Torchlight II keeps its
+        // macOS/Linux data inside the Steam install.
+        let steam_folders = |id: &str| -> Vec<String> {
+            get(id).detection.iter().flat_map(|d| &d.strategies).filter_map(|s| match s {
+                DetectionStrategy::SteamLibrary { folders } => Some(folders.clone()),
+                _ => None,
+            }).flatten().collect()
+        };
+        assert!(steam_folders("heroes_3").iter().any(|f| f == "Heroes of Might & Magic III - HD Edition"));
+        assert!(steam_folders("torchlight2").iter().any(|f| f == "Torchlight II/my games/runic games/torchlight 2"));
+        // Added 2026-10-29: install folders are Steam's installdir.
+        for (id, folder) in [
+            ("schedule_i", "Schedule I"),
+            ("sons_of_the_forest", "Sons Of The Forest"),
+            ("raft", "Raft"),
+            ("abiotic_factor", "AbioticFactor"),
+            ("grounded", "Grounded"),
+        ] {
+            assert!(steam_folders(id).iter().any(|f| f == folder), "{id}: Steam folder {folder}");
+        }
+        // RimWorld's newer builds (the 1.7 and Phoenix branches) run as RimWorld.exe.
+        assert!(get("rimworld").process_names.iter().any(|p| p == "RimWorld.exe"));
+        // Saves in Documents use %DOCUMENTS% (OneDrive/moved Documents), never a fixed path.
+        for g in &registry.games {
+            for c in &g.content_types {
+                assert!(c.roots.iter().all(|r| !r.to_lowercase().contains("%userprofile%/documents")), "{}/{}: use %DOCUMENTS%", g.id, c.id);
+                // Only `{account}`, and only as the last folder: `{64BitSteamID}`
+                // or a literal id would point every friend at the host's account.
+                for r in &c.roots {
+                    let r = r.replace('\\', "/");
+                    let placeholders = r.matches('{').count();
+                    assert!(placeholders == 0 || (placeholders == 1 && r.ends_with(&format!("/{}", crate::utils::ACCOUNT_FOLDER))), "{}/{}: {r}", g.id, c.id);
+                }
+                // Steam writes steam_autocloud.vdf (the account id) into cloud save folders.
+                if c.is_external() && c.extensions.is_empty() && c.file_type != "Mod" {
+                    assert!(c.exclude_files.iter().any(|f| f == "steam_autocloud.vdf"), "{}/{}: exclude steam_autocloud.vdf", g.id, c.id);
+                }
+            }
+        }
+        // Torchlight II on Steam keeps saves per account (save/<SteamID>/).
+        assert!(!ct("torchlight2", "saves").recursive);
+    }
+
+    /// Which plugins are on, and in what order, lives in `%LOCALAPPDATA%`
+    /// (`Plugins.txt`, and `loadorder.txt` from LOOT and Vortex). Folder names
+    /// per store from libloadorder's `appdata_folder_name`, checked 2026-11-04.
+    #[test]
+    fn bethesda_load_order_syncs() {
+        use crate::sync::diff::path_accepted_by;
+        let registry = load_registry();
+        for (id, first) in [
+            ("skyrim_se", "%LOCALAPPDATA%/Skyrim Special Edition"),
+            ("skyrim_le", "%LOCALAPPDATA%/Skyrim"),
+            ("fallout4", "%LOCALAPPDATA%/Fallout4"),
+            ("fallout_new_vegas", "%LOCALAPPDATA%/FalloutNV"),
+            ("fallout_3", "%LOCALAPPDATA%/Fallout3"),
+            ("oblivion", "%LOCALAPPDATA%/Oblivion"),
+            ("starfield", "%LOCALAPPDATA%/Starfield"),
+        ] {
+            let g = registry.games.iter().find(|g| g.id == id).unwrap_or_else(|| panic!("{id}"));
+            let ct = g.content_types.iter().find(|c| c.id == "load_order").unwrap_or_else(|| panic!("{id}/load_order"));
+            assert_eq!(ct.roots.first().map(String::as_str), Some(first), "{id}");
+            assert!(!ct.recursive, "{id}");
+            for path in ["@load_order/Plugins.txt", "@load_order/plugins.txt", "@load_order/loadorder.txt"] {
+                assert!(path_accepted_by(&g.content_types, path), "{id}: {path} should sync");
+            }
+            for path in ["@load_order/DLCList.txt", "@load_order/ContentCatalog.txt", "@load_order/notes.txt", "@load_order/Sub/plugins.txt", "@load_order/crash.log"] {
+                assert!(!path_accepted_by(&g.content_types, path), "{id}: {path} should not sync");
+            }
+        }
+        let se = registry.games.iter().find(|g| g.id == "skyrim_se").unwrap();
+        let roots = &se.content_types.iter().find(|c| c.id == "load_order").unwrap().roots;
+        for store in ["GOG", "EPIC", "MS"] {
+            assert!(roots.iter().any(|r| r.ends_with(&format!("Skyrim Special Edition {store}"))), "{store}");
+        }
+    }
+
+    /// Modpacks need their configs and recipe scripts to match or servers
+    /// kick players (issue #4). `options.txt` (keybinds, video, volume) and
+    /// the Distant Horizons LOD cache stay personal.
+    #[test]
+    fn minecraft_syncs_modpack_folders_but_not_personal_settings() {
+        use crate::sync::diff::path_accepted_by;
+        let registry = load_registry();
+        let mc = registry.games.iter().find(|g| g.id == "minecraft_java").expect("minecraft_java");
+        for path in [
+            "config/ftbquests/quests/chapters/intro.snbt",
+            "config/create-common.toml",
+            "defaultconfigs/ftbchunks-world.snbt",
+            "datapacks/mypack.zip",
+            "kubejs/server_scripts/recipes.js",
+            "kubejs/assets/kubejs/textures/item/coin.png",
+            "scripts/recipes.zs",
+            // Unpacked packs are folders, not zips.
+            "resourcepacks/Faithful/pack.mcmeta",
+            "resourcepacks/Faithful/assets/minecraft/textures/block/stone.png",
+            "shaderpacks/BSL/shaders/final.fsh",
+            "shaderpacks/BSL.zip",
+        ] {
+            assert!(path_accepted_by(&mc.content_types, path), "{path} should sync");
+        }
+        for path in [
+            "options.txt",
+            "optionsof.txt",
+            "Distant_Horizons_server_data/play.example.net/DistantHorizons.sqlite",
+            "logs/latest.log",
+            // Client-only: video settings, chosen shader, the host's mic device.
+            "config/sodium-options.json",
+            "config/iris.properties",
+            "config/voicechat/voicechat-client.properties",
+            "config/jei/world/local/bookmarks.ini",
+            "config/jei/jei-client.ini",
+            "config/create-client.toml",
+            "config/somemod/somemod-client.toml",
+            "config/sodium-extra-options.json",
+            "config/xaerominimap.txt",
+            "config/voicechat/voicechat-volumes.properties",
+            "kubejs/config/client.properties",
+            // ReAuth keeps the player's Minecraft login here.
+            "config/reauth.toml",
+            // Regenerated on every launch, so it would resync each time.
+            "kubejs/probe/generated/globals.d.ts",
+            "kubejs/exported/tags.json",
+            // Iris keeps each player's options for a shader next to it.
+            "shaderpacks/BSL.zip.txt",
+        ] {
+            assert!(!path_accepted_by(&mc.content_types, path), "{path} should not sync");
+        }
+        // `js` also drives the plan's "script files" warning, which reads only this list.
+        for ext in ["js", "zs"] {
+            assert!(mc.dangerous_script_extensions.iter().any(|e| e == ext), "{ext}: KubeJS/CraftTweaker scripts run code");
+        }
+        // `.js` is blocked from peers, except KubeJS scripts in `kubejs/`:
+        // the first version planned them and then dropped every one.
+        let info = |p: &str| crate::state::FileInfo { relative_path: p.into(), size: 10, hash: "a".repeat(64), modified: 0, file_type: "KubeJS".into() };
+        let receivable = |p: &str| crate::sync::diff::receivable(p, &info(p), &mc.content_types);
+        assert!(receivable("kubejs/server_scripts/recipes.js"));
+        assert!(receivable("kubejs/startup_scripts/items.js.disabled"));
+        for blocked in ["config/evil.js", "mods/evil.js", "kubejs/run.exe", "kubejs/desktop.ini", "kubejs/x.vbs"] {
+            assert!(!receivable(blocked), "{blocked} must stay blocked");
+        }
+        // The Content page groups tabs by file_type: a shared one listed every
+        // folder's files under each of these tabs.
+        let new_types: Vec<&str> = mc
+            .content_types
+            .iter()
+            .filter(|c| ["config", "defaultconfigs", "datapacks", "kubejs", "scripts"].contains(&c.id.as_str()))
+            .map(|c| c.file_type.as_str())
+            .collect();
+        let mut unique = new_types.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!((new_types.len(), unique.len()), (5, 5), "{new_types:?}");
+    }
+
+    /// Each exception to the peer blocklist is a security decision: adding
+    /// one means changing this list on purpose.
+    #[test]
+    fn blocked_extension_exceptions_are_pinned() {
+        let registry = load_registry();
+        let used: Vec<(String, String, String)> = registry
+            .games
+            .iter()
+            .flat_map(|g| g.content_types.iter().flat_map(move |c| c.allow_blocked_extensions.iter().map(move |e| (g.id.clone(), c.id.clone(), e.to_lowercase()))))
+            .collect();
+        assert_eq!(used, vec![("minecraft_java".to_string(), "kubejs".to_string(), "js".to_string())]);
+    }
+
+    /// Preloader patchers (e.g. Lethal Company's HookGenPatcher) live in
+    /// `BepInEx/patchers`: without them a friend got the plugins that need
+    /// them, which then failed to load.
+    #[test]
+    fn bepinex_games_sync_patchers_and_configs() {
+        use crate::sync::diff::path_accepted_by;
+        let registry = load_registry();
+        let bepinex: Vec<_> = registry
+            .games
+            .iter()
+            .filter(|g| g.content_types.iter().any(|c| c.folder == "BepInEx/plugins"))
+            .collect();
+        assert!(bepinex.len() >= 12, "only {} BepInEx games", bepinex.len());
+        for g in bepinex {
+            for path in ["BepInEx/patchers/HookGenPatcher/HookGenPatcher.dll", "BepInEx/config/com.example.mod.cfg"] {
+                assert!(path_accepted_by(&g.content_types, path), "{}: {path}", g.id);
+            }
+            assert!(g.dangerous_script_extensions.iter().any(|e| e == "dll"), "{}: patchers are code", g.id);
+        }
+        let valheim = registry.games.iter().find(|g| g.id == "valheim").expect("valheim");
+        assert!(path_accepted_by(&valheim.content_types, "BepInEx/config/EpicLoot/loottables.yml"));
     }
 
     /// The game's own files in a mods folder never sync: syncing Bethesda's
