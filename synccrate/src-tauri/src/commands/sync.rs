@@ -30,8 +30,10 @@ pub(crate) fn cancel_requested() -> bool {
 }
 
 /// Ask the running sync to stop after the current file. Never interrupts a
-/// file mid-transfer (the peer stream must stay in sync); the resume
-/// checkpoint is kept so the next sync continues where this one stopped.
+/// file the host is sending (the peer stream must stay in sync); downloads
+/// from friends in Party mode stop at once (their own streams), and files
+/// not started yet are skipped. The resume checkpoint is kept so the next
+/// sync continues where this one stopped.
 #[tauri::command]
 pub async fn cancel_sync(state: tauri::State<'_, Arc<Mutex<AppState>>>) -> Result<bool, String> {
     cancel_sync_inner(state.inner()).await
@@ -540,6 +542,17 @@ pub(crate) async fn execute_sync_inner(
     }
 
     let result = run_sync(state, &events, &plan, &base_path, &resolved_id, presync_backup_id, history_capture, history_not_kept).await;
+    {
+        // Stopped before reporting how it ended (`run_sync` reports Done,
+        // Failed or Idle for a cancel itself): the room must not show this
+        // friend "syncing" for the rest of the session.
+        let mut st = state.lock().await;
+        if result.is_err() && st.room_local.0.phase == crate::room::Phase::Syncing {
+            let mut p = st.room_local.0.clone();
+            p.phase = crate::room::Phase::Failed;
+            crate::network::room_net::set_local(&mut st, p);
+        }
+    }
 
     {
         let mut app_state = state.lock().await;
@@ -735,6 +748,31 @@ async fn run_sync(
     let mut files_received = 0u64;
     let started = std::time::Instant::now();
     let state_arc = state.clone();
+    // Party mode: friends who already have a file pass it on
+    // (`network::seed_net`). Downloads go in a shuffled order then, so
+    // friends start on different files and can swap them.
+    let seeds = if plan.actions.iter().any(|a| matches!(a, SyncAction::ReceiveFromRemote(_))) {
+        crate::network::seed_net::SeedSession::start(state).await
+    } else {
+        None
+    };
+    let shuffled: Option<Vec<SyncAction>> = seeds.as_ref().map(|_| {
+        let mut actions = plan.actions.clone();
+        crate::seed::shuffle_receives(&mut actions, rand::random::<u64>());
+        actions
+    });
+    let actions: &[SyncAction] = shuffled.as_deref().unwrap_or(&plan.actions);
+    let from_friends = || seeds.as_ref().map_or(0, |s| s.from_friends.load(std::sync::atomic::Ordering::Relaxed));
+    let room_progress = |phase, files_done, bytes_done| crate::room::RoomProgress {
+        phase,
+        files_done,
+        files_total: total_files,
+        bytes_done,
+        bytes_total: plan.total_bytes,
+        from_friends: from_friends(),
+    };
+    crate::network::room_net::set_local(&mut *state.lock().await, room_progress(crate::room::Phase::Syncing, 0, 0));
+    let mut last_room_poll: Option<std::time::Instant> = None;
 
     let plan_hash = plan
         .plan_hash
@@ -774,12 +812,62 @@ async fn run_sync(
     let mut undo_added: Vec<RecordedFile> = Vec::new();
     let mut undo_replaced: Vec<RecordedFile> = Vec::new();
     let mut undo_deleted: Vec<String> = Vec::new();
-
-    for action in &plan.actions {
-        if CANCEL_SYNC.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            cancelled = true;
-            break;
+    // Party mode: downloads already running ahead of the loop, by action
+    // index (`seed::AHEAD`), with their destination's match key. The loop
+    // still takes every result in plan order and books it as before.
+    let mut ahead: HashMap<usize, (String, u64, tokio::task::JoinHandle<Result<bool, String>>)> = HashMap::new();
+    // Party mode: each download's destination (match key) and whether it may
+    // be written at all, worked out once, and the downloads per destination.
+    // A file is never started ahead of an earlier one to the same place
+    // (names differing only in case are one file on Windows): the result is
+    // then the same as a plain sync's.
+    let dests: Vec<Option<(String, bool)>> = if seeds.is_some() {
+        actions
+            .iter()
+            .map(|a| match a {
+                SyncAction::ReceiveFromRemote(f) => {
+                    let (remote, local, _) = receive_target(plan, f);
+                    Some((diff::match_key(&local), diff::path_accepted_by(&content_types, &local) && diff::path_accepted_by(&content_types, &remote)))
+                }
+                _ => None,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut by_dest: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, d) in dests.iter().enumerate() {
+        if let Some((k, _)) = d {
+            by_dest.entry(k.as_str()).or_default().push(i);
         }
+    }
+
+    for (index, action) in actions.iter().enumerate() {
+        if !cancelled && CANCEL_SYNC.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            cancelled = true;
+        }
+        if cancelled && !ahead.is_empty() {
+            // The downloads still running must see it too (a friend's stops
+            // at once, and none falls back to the host): set again until
+            // they're booked, cleared after the loop.
+            CANCEL_SYNC.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        if cancelled {
+            // Nothing new starts, but downloads already running ahead still
+            // finish (or stop) and are booked below: a file they wrote must
+            // be in the undo record and the checkpoint.
+            if ahead.is_empty() {
+                break;
+            }
+            if !ahead.contains_key(&index) {
+                continue;
+            }
+        }
+        // Downloads ahead count as soon as they're done, not at their turn
+        // (the bar lagged, then jumped).
+        let (ahead_files, ahead_bytes) = ahead.values().filter(|(_, _, t)| t.is_finished()).fold((0u64, 0u64), |(n, b), (_, s, _)| (n + 1, b + s));
+        crate::network::room_net::set_local(&mut *state.lock().await, room_progress(crate::room::Phase::Syncing, files_done + ahead_files, bytes_done + ahead_bytes));
+        crate::network::room_net::sync_poll(state, app, peer_id, &mut last_room_poll).await;
         let action_path = match action {
             SyncAction::SendToRemote(f) => Some(&f.relative_path),
             SyncAction::ReceiveFromRemote(f) => Some(&f.relative_path),
@@ -810,20 +898,124 @@ async fn run_sync(
                 // condition `receive_target` used to choose it (replace vs.
                 // new), kept here for the undo record.
                 let is_replace = plan.use_theirs.contains_key(&file_info.relative_path);
-                let result = transfer::receive_file(
-                    &state_arc,
-                    peer_id,
-                    base_path,
-                    transfer::ReceiveRequest {
-                        remote_path: &remote_path,
-                        local_path: &local_path,
-                        expected_hash: &file_info.hash,
-                        expected_size: Some(file_info.size),
-                        policy,
-                        modified_secs: Some(file_info.modified),
-                    },
-                )
-                .await;
+                let running_ahead = ahead.contains_key(&index);
+                let friend = match &seeds {
+                    Some(session) if !running_ahead && !cancelled => {
+                        if session.have_due() {
+                            let remaining: Vec<String> = actions[index..]
+                                .iter()
+                                .filter_map(|a| match a {
+                                    SyncAction::ReceiveFromRemote(f) if !f.hash.is_empty() && !excluded.contains(f.relative_path.as_str()) => Some(f.hash.clone()),
+                                    _ => None,
+                                })
+                                .collect();
+                            session.refresh_have(remaining).await;
+                        }
+                        session.hold(&file_info.hash)
+                    }
+                    _ => None,
+                };
+                // Start the next few files a friend has, so they arrive while
+                // this one does.
+                if let (Some(session), false) = (&seeds, cancelled) {
+                    let slots = crate::seed::AHEAD.saturating_sub(ahead.len());
+                    if slots > 0 {
+                        let in_flight: HashSet<String> = ahead.values().map(|(k, _, _)| k.clone()).collect();
+                        let upcoming = actions
+                            .iter()
+                            .enumerate()
+                            .skip(index + 1)
+                            .take(crate::seed::AHEAD_SCAN)
+                            .filter_map(|(j, a)| match (a, &dests[j]) {
+                                // `accepted`: the same check the loop makes at its turn,
+                                // so nothing outside the content folders is ever started.
+                                (SyncAction::ReceiveFromRemote(f), Some((key, true))) if !ahead.contains_key(&j) && !f.hash.is_empty() && !excluded.contains(f.relative_path.as_str()) => {
+                                    // An earlier download to the same place, not started
+                                    // yet, goes first.
+                                    let earlier = by_dest.get(key.as_str()).is_some_and(|at| at.iter().any(|&k| k > index && k < j && !ahead.contains_key(&k)));
+                                    (!earlier && session.can_pick(&f.hash)).then(|| (j, key.clone()))
+                                }
+                                _ => None,
+                            });
+                        // `upcoming` holds only files a free friend has.
+                        let chosen = crate::seed::pick_ahead(upcoming, |_| true, &in_flight, &diff::match_key(&local_path), slots);
+                        for j in chosen {
+                            let SyncAction::ReceiveFromRemote(f) = &actions[j] else { continue };
+                            let Some(hold) = session.hold(&f.hash) else { continue };
+                            let (remote, local, policy) = receive_target(plan, f);
+                            let key = diff::match_key(&local);
+                            let f_size = f.size;
+                            let (st, pid, base, f) = (state.clone(), peer_id.to_string(), base_path.to_string(), f.clone());
+                            let task = tokio::spawn(async move {
+                                // Released when the task ends, a panic included.
+                                let hold = hold;
+                                transfer::receive_file(
+                                    &st,
+                                    &pid,
+                                    &base,
+                                    transfer::ReceiveRequest {
+                                        remote_path: &remote,
+                                        local_path: &local,
+                                        expected_hash: &f.hash,
+                                        expected_size: Some(f.size),
+                                        policy,
+                                        modified_secs: Some(f.modified),
+                                        seed: Some((hold.session.as_ref(), hold.node.as_str())),
+                                    },
+                                )
+                                .await
+                            });
+                            ahead.insert(j, (key, f_size, task));
+                        }
+                    }
+                }
+                let result = match ahead.remove(&index) {
+                    Some((_, _, task)) => task.await.unwrap_or_else(|e| Err(format!("Download stopped: {e}"))),
+                    None => {
+                        // A file ahead may write the same destination (a name
+                        // differing only in case, which no friend had for this
+                        // one, so the lookahead never compared them): let it
+                        // finish first, as the plain order would.
+                        let key = diff::match_key(&local_path);
+                        while ahead.values().any(|(k, _, t)| *k == key && !t.is_finished()) {
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        }
+                        let started = std::time::Instant::now();
+                        let r = transfer::receive_file(
+                            &state_arc,
+                            peer_id,
+                            base_path,
+                            transfer::ReceiveRequest {
+                                remote_path: &remote_path,
+                                local_path: &local_path,
+                                expected_hash: &file_info.hash,
+                                expected_size: Some(file_info.size),
+                                policy,
+                                modified_secs: Some(file_info.modified),
+                                seed: friend.as_ref().map(|h| (h.session.as_ref(), h.node.as_str())),
+                            },
+                        )
+                        .await;
+                        // The host's speed, which a friend must keep up with
+                        // (`SeedSession::limits`). Only real downloads count.
+                        if let (Some(session), None, Ok(true)) = (&seeds, &friend, &r) {
+                            session.host_done(file_info.size, started.elapsed());
+                        }
+                        r
+                    }
+                };
+                drop(friend);
+                // Friends in a Party-mode room can get it from us now, before
+                // a rescan has its hash. Whenever we're in one, not only when
+                // someone else seeds: the first friend to sync (alone) used to
+                // record nothing, so friends who came later got it all from
+                // the host.
+                if result.is_ok() && !file_info.hash.is_empty() {
+                    let mut st = state.lock().await;
+                    if crate::network::seed_net::our_seed(&st).is_some() {
+                        st.seedable.insert(file_info.hash.clone(), local_path.clone());
+                    }
+                }
                 match result {
                     // Already there with the right content: nothing was
                     // written, so it isn't this sync's to undo (recording it
@@ -853,6 +1045,11 @@ async fn run_sync(
                             undo_added.push(recorded);
                         }
                     }
+                    // Stopped by Cancel before it started (Party mode): not a
+                    // failure, and the next sync gets it.
+                    // A file that never started counts the sync as cancelled
+                    // (Cancel during the last one would otherwise read "done").
+                    Err(e) if e == SYNC_CANCELLED => cancelled = true,
                     Err(e) => {
                         files_done += 1;
                         sync_errors.push(format!("{}: {}", file_info.relative_path, crate::utils::plain_io_error(&e)));
@@ -1008,6 +1205,36 @@ async fn run_sync(
     if files_received > 0 && read_sync_config().clear_cache_after_sync {
         clear_post_sync_caches(state, app, base_path).await;
     }
+
+    if let Some(s) = &seeds {
+        let mut st = state.lock().await;
+        st.seed_last_parallel = s.max_in_flight.load(std::sync::atomic::Ordering::SeqCst);
+        st.seed_last_busy = s.busy.load(std::sync::atomic::Ordering::SeqCst);
+        st.seed_last_failed = s.failed.load(std::sync::atomic::Ordering::SeqCst);
+        st.seed_last_errors = s.errors.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    }
+    // Every download started ahead is booked at its turn; one left over
+    // would mean a file written outside the undo record, so wait for it
+    // rather than let it run on after the sync.
+    if !ahead.is_empty() {
+        log::warn!("Party mode: {} download(s) ahead were never booked", ahead.len());
+        for (_, (_, _, task)) in ahead.drain() {
+            let _ = task.await;
+        }
+    }
+    if cancelled {
+        // Set again for the downloads ahead (above); this sync is over.
+        CANCEL_SYNC.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    let phase = if cancelled {
+        crate::room::Phase::Idle
+    } else if sync_errors.is_empty() {
+        crate::room::Phase::Done
+    } else {
+        crate::room::Phase::Failed
+    };
+    crate::network::room_net::set_local(&mut *state.lock().await, room_progress(phase, files_done, bytes_done));
 
     let _ = app.emit(
         "sync-complete",
@@ -1351,6 +1578,10 @@ pub struct SyncConfig {
     /// The hosting port picked in Settings (lost on restart before).
     #[serde(default)]
     pub session_port: Option<u16>,
+    /// Hosting: friends pass files they already have on to each other
+    /// (`crate::room`), and a session takes `room::MAX_PARTY_PEERS`.
+    #[serde(default = "default_true")]
+    pub party_mode: bool,
 }
 
 /// Per game, so a list can't grow without bound.
@@ -1378,6 +1609,7 @@ impl Default for SyncConfig {
             keep_file_history: true,
             always_skip: std::collections::HashMap::new(),
             session_port: None,
+            party_mode: true,
         }
     }
 }
@@ -1681,6 +1913,7 @@ mod tests {
             keep_file_history: false,
             always_skip: Default::default(),
             session_port: None,
+            party_mode: true,
         };
         let json = serde_json::to_string(&config).expect("serialize");
         let parsed: SyncConfig = serde_json::from_str(&json).expect("deserialize");

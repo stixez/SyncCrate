@@ -60,6 +60,9 @@ interface AppState {
   /** Bumped on the backend's offers-updated / offer-updated events. */
   offersVersion: number;
   bumpOffersVersion: () => void;
+  /** Bumped on "room-updated" (a friend's progress report). */
+  roomVersion: number;
+  bumpRoomVersion: () => void;
   /** Last "Check for updates" result per game (kept while the app runs,
    * except CurseForge's part: see `forgetCurseForge`). */
   modUpdates: Record<string, UpdateReport>;
@@ -275,6 +278,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   setHiddenGames: (hiddenGames) => set({ hiddenGames }),
   offersVersion: 0,
   bumpOffersVersion: () => set((s) => ({ offersVersion: s.offersVersion + 1 })),
+  roomVersion: 0,
+  bumpRoomVersion: () => set((s) => ({ roomVersion: s.roomVersion + 1 })),
   modUpdates: {},
   setModUpdates: (game, report) => set((s) => ({ modUpdates: { ...s.modUpdates, [game]: report } })),
   forgetCurseForge: (game) =>

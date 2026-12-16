@@ -4,6 +4,15 @@ Every SyncCrate release, newest first. The app shows a version's notes once afte
 
 Releasing: rename `## Unreleased` to `## X.Y.Z — YYYY-MM-DD` before tagging. Start with a one-paragraph summary, then `### Highlights` (the update popup shows its first four items).
 
+## 0.9.0 — 2026-12-16
+
+LAN parties get Party mode: friends pass files on to each other, so a whole room can sync at once instead of waiting on the host. Sims 4 players get a Tray gallery that finds the CC a household or lot is missing and gets just those files.
+
+### Highlights
+- **Party mode for LAN parties.** Friends who already have a file pass it on to the others, and a friend downloads from several friends and the host at once, so a room syncs much faster. On by default (a switch in the host's **Who's connected** panel), up to 16 friends. **Who's connected** shows everyone's progress on every PC.
+- **Sims 4 Tray gallery.** The **Tray** page shows your households, lots and rooms with the CC each one uses, and **Get missing files** downloads just the CC the host has that an item needs.
+- **Every file is still checked.** A friend can only pass on files from the host's shared set, and each one is checked against the host's copy before it's used. A bad or missing copy simply comes from the host. Friends and hosts on older versions sync as before.
+
 ## 0.8.9 — 2026-11-04
 
 Satisfactory, V Rising and Abiotic Factor saves now sync and can be passed around a crew, Bethesda games share their load order, and friends can match the host's Steam Workshop mods in a few clicks. The Guide is easier to find your way around, too.

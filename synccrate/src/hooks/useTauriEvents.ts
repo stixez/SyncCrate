@@ -605,6 +605,9 @@ export function useTauriEvents() {
           useAppStore.getState().bumpCrewsVersion();
         }),
         // Shared saves live in the crew store.
+        listen("room-updated", () => {
+          useAppStore.getState().bumpRoomVersion();
+        }),
         listen("handoff-updated", () => {
           useAppStore.getState().bumpCrewsVersion();
         }),

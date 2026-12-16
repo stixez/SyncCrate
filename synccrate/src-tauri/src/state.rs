@@ -453,6 +453,51 @@ pub struct AppState {
     /// Client side: our offer to the host, and whether the host takes offers.
     pub offer_out: Option<crate::offers::OutgoingOffer>,
     pub offers_available: bool,
+    /// Host: friends' latest progress reports (`crate::room`).
+    pub room: crate::room::HostRoom,
+    /// Client: the host answers `RoomSync` (`crate::room::FEATURE`).
+    pub room_available: bool,
+    /// Client: the room as the host last sent it.
+    pub room_view: crate::room::RoomView,
+    /// Party mode: the iroh endpoint friends reach us on (the app's own, or
+    /// a test's) and its LAN addresses (`network::seed_net`).
+    pub seed_ep: Option<iroh::Endpoint>,
+    pub seed_addrs: Vec<String>,
+    /// Party mode: files received this session (hash, path), servable to
+    /// friends before the next rescan has their hashes.
+    pub seedable: HashMap<String, String>,
+    /// Party mode: uploads to friends running at once (`seed::MAX_UPLOADS`).
+    pub seed_uploads: Arc<tokio::sync::Semaphore>,
+    /// Party mode: what we can serve friends, and the file lists it was
+    /// built from (`seed_net::servable`).
+    pub seed_cache: Option<((u64, u64, usize, usize, u64), Arc<crate::network::seed_net::Servable>)>,
+    /// Bumped whenever `seedable` or a file list changes (`seed_net::servable`).
+    pub seed_gen: u64,
+    /// Party mode: the most friend downloads the last sync ran at once.
+    pub seed_last_parallel: usize,
+    /// ...and how many times a friend answered "busy".
+    pub seed_last_busy: usize,
+    /// ...and how many times one failed (a strike or a give-up).
+    pub seed_last_failed: usize,
+    /// ...and why (the first few).
+    pub seed_last_errors: Vec<String>,
+    /// Host: the room's secret for Party mode (`RoomStatus::token`).
+    pub room_token: String,
+    /// `seed_addrs` come from this PC's interfaces (kept current), not a test.
+    pub seed_addrs_auto: bool,
+    /// Tests: hashes we started sending to friends.
+    #[cfg(test)]
+    pub seed_served: Vec<String>,
+    /// Client: our own progress for the room, and a change counter
+    /// (`network::room_net::set_local`).
+    pub room_local: (crate::room::RoomProgress, u64),
+    /// Client: the host answers `CcIndexRequest` (`crate::sims_tray::FEATURE`).
+    pub tray_cc_available: bool,
+    /// Client: the host's CC index, fetched when the Tray gallery first asks.
+    pub host_cc_index: Option<Arc<crate::sims_tray::CcIndex>>,
+    /// Client: why the last fetch failed. Kept until "Check again", so a
+    /// rescan doesn't ask a slow host again (it holds the stream meanwhile).
+    pub host_cc_error: Option<String>,
     /// Client: the host takes part in save handoff (`crate::handoff`).
     pub handoff_available: bool,
     /// Client: the host's node id is proven (we dialled it over iroh).
@@ -575,6 +620,27 @@ impl Default for AppState {
             offers_in: HashMap::new(),
             offer_out: None,
             offers_available: false,
+            room: Default::default(),
+            room_available: false,
+            room_view: Default::default(),
+            room_local: Default::default(),
+            seed_ep: None,
+            seed_addrs: Vec::new(),
+            seedable: HashMap::new(),
+            seed_uploads: Arc::new(tokio::sync::Semaphore::new(crate::seed::MAX_UPLOADS)),
+            seed_cache: None,
+            seed_gen: 0,
+            seed_last_parallel: 0,
+            seed_last_busy: 0,
+            seed_last_failed: 0,
+            seed_last_errors: Vec::new(),
+            room_token: crate::room::new_token(),
+            seed_addrs_auto: false,
+            #[cfg(test)]
+            seed_served: Vec::new(),
+            tray_cc_available: false,
+            host_cc_index: None,
+            host_cc_error: None,
             handoff_available: false,
             host_proven: false,
             handoff_in: HashMap::new(),

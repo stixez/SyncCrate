@@ -76,7 +76,7 @@ fn decompress_chunk(data: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 /// Sanitize GameInfo received from an untrusted peer.
-fn sanitize_game_info(info: GameInfo) -> GameInfo {
+pub(crate) fn sanitize_game_info(info: GameInfo) -> GameInfo {
     let game_version = info.game_version.map(|v| {
         v.chars()
             .filter(|c| !c.is_control())
@@ -265,7 +265,25 @@ pub async fn run_listener(
 /// only counted peers that had finished the handshake, so thousands of
 /// half-open connections could each hold a buffer before the PIN check.
 static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-const MAX_IN_FLIGHT: usize = MAX_PEERS + 8;
+/// Connections whose host said goodbye (`Disconnect`) to a request rather
+/// than to the message loop, by peer id. Not in AppState: they hold the
+/// stream when they read it.
+static HOST_LEFT: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
+
+pub(crate) fn note_host_left(peer_id: &str) {
+    HOST_LEFT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(peer_id.to_string());
+}
+
+fn take_host_left(peer_id: &str) -> bool {
+    HOST_LEFT.lock().unwrap_or_else(|e| e.into_inner()).as_mut().is_some_and(|s| s.remove(peer_id))
+}
+
+/// Why a full host turns a friend away.
+fn full_message(max: usize) -> String {
+    format!("This host already has {max} friends connected. Try again when someone leaves.")
+}
+
+const MAX_IN_FLIGHT: usize = crate::room::MAX_PARTY_PEERS + 8;
 
 pub(crate) struct HandshakeSlot;
 
@@ -322,6 +340,12 @@ impl Drop for SourceSlot {
 /// its brackets), or the whole `internet:<node>` label.
 fn source_key(label: &str) -> String {
     if label.starts_with("internet:") {
+        return label.to_string();
+    }
+    // Tests run every friend from 127.0.0.1: there, each connection is its
+    // own source, or a room of more than three friends can't be tested.
+    #[cfg(test)]
+    if label.starts_with("127.") {
         return label.to_string();
     }
     label.rsplit_once(':').map_or(label, |(host, _)| host).to_string()
@@ -402,9 +426,22 @@ pub async fn serve_incoming(
     // Enforce connection limit
     {
         let app_state = state.lock().await;
-        if app_state.connections.len() >= MAX_PEERS {
-            log::warn!("Rejecting connection from {} — max peers ({}) reached", label, MAX_PEERS);
-            // Dropping the stream closes it; the peer sees the connection end
+        let max = crate::room::max_peers(MAX_PEERS);
+        if app_state.connections.len() >= max {
+            drop(app_state);
+            log::warn!("Rejecting connection from {} — max peers ({}) reached", label, max);
+            // Only closing it left the friend with "connection aborted".
+            // Read their Hello first: closing a TCP socket with unread data
+            // sends a reset, and Windows then drops our Error before the
+            // friend reads it. Bounded like the other refusals above.
+            let mut stream = stream;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                // With the Hello's size cap: this is before any PIN check.
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(1), protocol::recv_hello(&mut stream)).await;
+                let _ = protocol::send_message(&mut stream, &Message::Error { message: full_message(max) }).await;
+                stream.close_gracefully().await;
+            })
+            .await;
             return;
         }
     }
@@ -555,7 +592,7 @@ async fn handle_client(
                 game_id: Some(our_game),
                 node_id: our_node,
                 crews,
-                features: vec![crate::chat::FEATURE.to_string(), crate::offers::FEATURE.to_string(), crate::handoff::FEATURE.to_string(), crate::registry::EXTERNAL_FOLDERS_FEATURE.to_string()],
+                features: vec![crate::chat::FEATURE.to_string(), crate::offers::FEATURE.to_string(), crate::handoff::FEATURE.to_string(), crate::registry::EXTERNAL_FOLDERS_FEATURE.to_string(), crate::sims_tray::FEATURE.to_string(), crate::room::FEATURE.to_string()],
             },
         )
         .await?;
@@ -582,14 +619,15 @@ async fn handle_client(
         }
         // Checked before the handshake too, but concurrent joins all passed
         // that check and could overshoot the limit.
-        if app_state.connections.len() >= MAX_PEERS {
+        let max = crate::room::max_peers(MAX_PEERS);
+        if app_state.connections.len() >= max {
             drop(app_state);
             // It already got a Welcome; without a reason it only saw the
             // connection close.
             let mut s = stream.lock().await;
-            let _ = protocol::send_message(&mut *s, &Message::Error { message: format!("This host already has {MAX_PEERS} friends connected. Try again when someone leaves.") }).await;
+            let _ = protocol::send_message(&mut *s, &Message::Error { message: full_message(max) }).await;
             s.close_gracefully().await;
-            return Err(format!("Rejecting {}: max peers ({}) reached", peer_label, MAX_PEERS));
+            return Err(format!("Rejecting {}: max peers ({}) reached", peer_label, max));
         }
         let peer = crate::state::PeerInfo {
             id: peer_id.clone(),
@@ -841,6 +879,8 @@ async fn handle_client(
                         let chunk_size = 65536;
                         let mut buf = vec![0u8; chunk_size];
                         let mut offset = 0u64;
+                        // Bytes sent since the room last heard (`room_net::note_sending`).
+                        let mut unnoted = 0u64;
 
                         // Reuse the hash computed during scanning when the file is
                         // unchanged (same size + mtime). Re-hashing the whole file on
@@ -965,12 +1005,14 @@ async fn handle_client(
                             )
                             .await?;
                             offset += n as u64;
+                            unnoted += n as u64;
 
                             // Emit chunk progress to frontend
                             if last_progress.elapsed() < std::time::Duration::from_millis(100) {
                                 continue;
                             }
                             last_progress = tokio::time::Instant::now();
+                            crate::network::room_net::note_sending(&app, &peer_id, offset, std::mem::take(&mut unnoted));
                             let _ = app.emit(
                                 "peer-download-progress",
                                 serde_json::json!({
@@ -988,6 +1030,8 @@ async fn handle_client(
                             continue;
                         }
                         peer_files_sent += 1;
+                        // Its bytes are in the friend's next report now.
+                        crate::network::room_net::note_sending(&app, &peer_id, 0, unnoted);
                         protocol::send_message(&mut *s, &Message::FileComplete { path }).await?;
 
                         // Emit completion for this file
@@ -1035,6 +1079,16 @@ async fn handle_client(
             }
             Message::Ping => {
                 // Keepalive — no-op, resets the idle timeout
+            }
+            Message::RoomSync { progress, seed } => {
+                let reply = crate::network::room_net::host_sync(&state, &app, &peer_id, progress, seed).await;
+                let mut s = stream.lock().await;
+                protocol::send_message(&mut *s, &reply).await?;
+            }
+            Message::CcIndexRequest => {
+                let (files, pending) = crate::commands::tray_gallery::host_cc_index(&state).await;
+                let mut s = stream.lock().await;
+                protocol::send_message(&mut *s, &Message::CcIndexResponse { files, pending }).await?;
             }
             Message::OfferSync { files } => {
                 let reply = host_offer_sync(&state, &app, &peer_id, &peer_name, files).await;
@@ -1349,7 +1403,7 @@ pub(crate) async fn run_client_session(
                 game_id: Some(our_game),
                 node_id: our_node,
                 crews,
-                features: vec![crate::chat::FEATURE.to_string(), crate::offers::FEATURE.to_string(), crate::handoff::FEATURE.to_string(), crate::registry::EXTERNAL_FOLDERS_FEATURE.to_string()],
+                features: vec![crate::chat::FEATURE.to_string(), crate::offers::FEATURE.to_string(), crate::handoff::FEATURE.to_string(), crate::registry::EXTERNAL_FOLDERS_FEATURE.to_string(), crate::sims_tray::FEATURE.to_string(), crate::room::FEATURE.to_string()],
             },
         )
         .await?;
@@ -1385,7 +1439,7 @@ pub(crate) async fn run_client_session(
                         let _ = app.emit("crews-changed", serde_json::json!({}));
                     }
                 }
-                (name, clean_peer_text(&version, 32), supports_compression, game_id, host_node, (crate::chat::supports(&features), crate::offers::supports(&features), crate::handoff::supports(&features)))
+                (name, clean_peer_text(&version, 32), supports_compression, game_id, host_node, (crate::chat::supports(&features), crate::offers::supports(&features), crate::handoff::supports(&features), features.iter().any(|f| f == crate::sims_tray::FEATURE), features.iter().any(|f| f == crate::room::FEATURE)))
             }
             // Shown to the user: a host must not be able to paste a novel into the UI.
             Message::Error { message } => return Err(clean_peer_text(&message, 300)),
@@ -1490,6 +1544,17 @@ pub(crate) async fn run_client_session(
         app_state.chat.available = host_chat.0;
         app_state.offers_available = host_chat.1;
         app_state.handoff_available = host_chat.2;
+        app_state.tray_cc_available = host_chat.3;
+        app_state.room_available = host_chat.4;
+        app_state.room_view = Default::default();
+        // A new host must not see the last session's "done".
+        app_state.room_local = Default::default();
+        app_state.seedable.clear();
+        app_state.seed_cache = None;
+        take_host_left(peer_id);
+        app_state.seed_gen += 1;
+        app_state.host_cc_index = None;
+        app_state.host_cc_error = None;
         app_state.host_proven = dialled_node.is_some();
         app_state.offer_out = None;
     }
@@ -1502,7 +1567,7 @@ pub(crate) async fn run_client_session(
 
     // Client message loop — keeps connection alive, handles host messages,
     // detects disconnects. Runs until the connection drops.
-    client_message_loop(state, app, stream, peer_id, host_name_for_loop, host_chat.0, host_chat.1, host_chat.2).await;
+    client_message_loop(state, app, stream, peer_id, host_name_for_loop, host_chat.0, host_chat.1, host_chat.2, host_chat.4).await;
 
     Ok(())
 }
@@ -1519,8 +1584,11 @@ async fn client_message_loop(
     chat: bool,
     offers: bool,
     handoff: bool,
+    room: bool,
 ) {
     let mut clean_disconnect = false;
+    let mut last_room = std::time::Instant::now() - crate::room::POLL;
+    let mut room_sent = u64::MAX;
     let mut last_handoff = std::time::Instant::now() - crate::network::handoff_net::POLL;
     let mut disconnect_reason = String::new();
     let mut last_ping = std::time::Instant::now();
@@ -1537,6 +1605,8 @@ async fn client_message_loop(
             if app_state.session_type != crate::state::SessionType::Client
                 || !app_state.connections.contains_key(peer_id)
             {
+                // A goodbye a request noted must not outlive this session.
+                take_host_left(peer_id);
                 return; // Already cleaned up externally (e.g. user called disconnect)
             }
         }
@@ -1565,6 +1635,17 @@ async fn client_message_loop(
             None
         };
         let mut handoff_reply: Option<(String, Vec<crate::handoff::CrewSaves>)> = None;
+        // Our progress for the room (`crate::room`): on its poll, or at once
+        // when it changed (a sync started or finished).
+        let mut room_req = if room {
+            let st = state.lock().await;
+            let (progress, version) = st.room_local.clone();
+            let seed = crate::network::seed_net::our_seed(&st);
+            (last_room.elapsed() >= crate::room::POLL || version != room_sent).then_some((progress, seed, version))
+        } else {
+            None
+        };
+        let mut room_reply = None;
 
         // Try to read from stream without blocking sync operations.
         // try_lock avoids holding the stream while a file transfer is in progress.
@@ -1602,7 +1683,22 @@ async fn client_message_loop(
                     }
                     None => None,
                 };
-                if let Some(early) = offer_early.or(handoff_early) { early } else {
+                let room_early = match room_req.take().filter(|_| offer_early.is_none() && handoff_early.is_none()) {
+                    Some((progress, seed, version)) => {
+                        last_room = std::time::Instant::now();
+                        let wait = poll_reply_wait(&s);
+                        match crate::network::room_net::round_trip(&mut s, progress, seed, wait).await {
+                            Ok((status, pending)) => {
+                                room_sent = version;
+                                room_reply = status;
+                                pending.map(|m| Ok(Some(m)))
+                            }
+                            Err(e) => Some(Err(e)),
+                        }
+                    }
+                    None => None,
+                };
+                if let Some(early) = offer_early.or(handoff_early).or(room_early) { early } else {
                 match chat_req.take() {
                     Some((since, outgoing, synced, report_seq)) => {
                         last_chat = std::time::Instant::now();
@@ -1635,6 +1731,9 @@ async fn client_message_loop(
         }
         if let Some((node, saves)) = handoff_reply {
             crate::network::handoff_net::poll_apply(&state, &app, &node, saves).await;
+        }
+        if let Some(status) = room_reply {
+            crate::network::room_net::apply(&state, &app, status).await;
         }
 
         if let Some((batch, sent, reported)) = chat_reply {
@@ -1701,6 +1800,11 @@ async fn client_message_loop(
         }
     }
 
+    // A request (a sync's room poll, a manifest refresh) read the host's
+    // goodbye before this loop could: still a clean leave, so no reconnect.
+    if take_host_left(peer_id) {
+        clean_disconnect = true;
+    }
     let reason = if clean_disconnect {
         "Host disconnected".to_string()
     } else if disconnect_reason.is_empty() {
@@ -2132,7 +2236,10 @@ pub async fn refresh_remote_manifest(
                 Message::Error { message } => return Err(clean_peer_text(&message, 300)),
                 // The host closes the socket right after this; the message loop's
                 // next read fails and runs the normal disconnect cleanup.
-                Message::Disconnect => return Err("Host disconnected".to_string()),
+                Message::Disconnect => {
+                    note_host_left(peer_id);
+                    return Err("Host disconnected".to_string());
+                }
                 _ => {} // Pong etc.
             }
         }
@@ -2147,6 +2254,81 @@ pub async fn refresh_remote_manifest(
     conn.remote_manifest = Some(manifest.clone());
     conn.remote_links = links;
     Ok(manifest)
+}
+
+/// The host reads every package index before answering; a cold 20k-file
+/// Mods folder on a slow disk takes minutes.
+const CC_INDEX_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The host's CC index (feature `tray_cc`), for the Tray gallery. The host
+/// reads its packages' indexes first, which can take a while on a big Mods
+/// folder it hasn't read yet.
+pub async fn request_cc_index(state: &Arc<Mutex<AppState>>, peer_id: &str) -> Result<Vec<crate::sims_tray::CcIndexFile>, String> {
+    let stream = {
+        let app_state = state.lock().await;
+        app_state.connections.get(peer_id).map(|c| c.stream.clone()).ok_or_else(|| format!("No connection for peer '{}'", peer_id))?
+    };
+    let started = std::time::Instant::now();
+    loop {
+        // The host answers at once: its list, or "not ready" while it reads
+        // its packages in the background. We ask again a little later, and
+        // never hold the stream (chat, syncs) while it works.
+        match cc_index_round_trip(state, &stream, peer_id).await? {
+            Some(files) => return Ok(files),
+            None if started.elapsed() >= CC_INDEX_WAIT => return Err("Timed out waiting for the host's CC list".to_string()),
+            None => {
+                tokio::time::sleep(std::time::Duration::from_millis(CC_RETRY_MS.load(std::sync::atomic::Ordering::Relaxed))).await;
+                if !state.lock().await.connections.contains_key(peer_id) {
+                    return Err("Disconnected from the host".to_string());
+                }
+            }
+        }
+    }
+}
+
+/// How long a client waits before asking a busy host again.
+static CC_RETRY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(3_000);
+
+#[cfg(test)]
+pub fn set_cc_retry_ms(ms: u64) {
+    CC_RETRY_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// One `CcIndexRequest`; None: the host is still building its list.
+async fn cc_index_round_trip(state: &Arc<Mutex<AppState>>, stream: &Mutex<PeerStream>, peer_id: &str) -> Result<Option<Vec<crate::sims_tray::CcIndexFile>>, String> {
+    let mut s = lock_stream(stream, state, peer_id, false).await?;
+    protocol::send_message(&mut *s, &Message::CcIndexRequest).await?;
+    let started = std::time::Instant::now();
+    loop {
+        let Some(msg) = protocol::try_recv_message(&mut *s, std::time::Duration::from_secs(1)).await? else {
+            if !state.lock().await.connections.contains_key(peer_id) {
+                return Err("Disconnected from the host".to_string());
+            }
+            // The host answers within seconds; a late reply is skipped by
+            // the next reader (`request_file`, the message loop).
+            if started.elapsed() >= std::time::Duration::from_secs(20) {
+                s.mark_abandoned();
+                return Err("The host stopped answering".to_string());
+            }
+            continue;
+        };
+        match msg {
+            Message::CcIndexResponse { files, pending } => return Ok((!pending).then_some(files)),
+            Message::GameInfoExchange { game_info } => {
+                let sanitized = sanitize_game_info(game_info);
+                let mut app_state = state.lock().await;
+                if let Some(conn) = app_state.connections.get_mut(peer_id) {
+                    conn.info.game_info = Some(sanitized);
+                }
+            }
+            Message::Error { message } => return Err(clean_peer_text(&message, 300)),
+            Message::Disconnect => {
+                note_host_left(peer_id);
+                return Err("Host disconnected".to_string());
+            }
+            _ => {}
+        }
+    }
 }
 
 /// What a download may do to a file already at its destination.
@@ -2174,6 +2356,8 @@ pub struct ReceiveRequest<'a> {
     /// could fill the disk with files the plan showed as tiny.
     pub expected_size: Option<u64>,
     pub policy: ReplacePolicy,
+    /// Party mode: the friend to ask first (`seed_net::SeedSession`).
+    pub seed: Option<(&'a crate::network::seed_net::SeedSession, &'a str)>,
     /// The host's modified time (unix seconds), given to the written file.
     /// Games that order mods by file date (Oblivion, New Vegas, Morrowind
     /// plugins) got a reshuffled load order when every synced file was dated
@@ -2278,6 +2462,16 @@ fn destination_unchanged(dest: &std::path::Path, before: Option<&ExistingFile>) 
 /// hashing a multi-GB file first).
 const FILE_HEADER_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 
+fn nanos_now() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
+}
+
+/// `<name>.<ext>.<nanos>.tmp` next to the destination: the one download-temp
+/// shape `diff::is_synccrate_temp` recognises (and crash recovery removes).
+fn download_tmp_path_with(dest_path: &std::path::Path, nanos: u128) -> std::path::PathBuf {
+    dest_path.with_extension(format!("{}.{}.tmp", dest_path.extension().and_then(|e| e.to_str()).unwrap_or(""), nanos))
+}
+
 pub async fn receive_file(
     state: &Arc<Mutex<AppState>>,
     peer_id: &str,
@@ -2333,20 +2527,81 @@ pub async fn receive_file(
     }
 
     // Atomic write: stream chunks to temp file, then rename
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let tmp_path = dest_path.with_extension(
-        format!(
-            "{}.{}.tmp",
-            dest_path.extension().and_then(|e| e.to_str()).unwrap_or(""),
-            unique,
-        ),
-    );
+    let tmp_nanos = nanos_now();
+    let tmp_path = download_tmp_path_with(&dest_path, tmp_nanos);
 
+    // Party mode: a friend first, if one has it (the same checks apply:
+    // size and hash against the host's list, then the same rename below).
+    let mut from_friend = false;
+    if let (Some((session, node)), Some(size)) = (req.seed, req.expected_size) {
+        if !req.expected_hash.is_empty() {
+            match session.fetch(node, req.expected_hash, size, &tmp_path, req.remote_path).await {
+                Ok(()) => from_friend = true,
+                Err(e) => log::info!("Party mode: {} from a friend failed ({}); getting it from the host", req.remote_path, e.message),
+            }
+        }
+    }
+    // Cancel ends this file (Party mode only): falling back to the host
+    // would download the whole of it anyway (it answers at once, so its wait
+    // never sees Cancel). A plain download still finishes its file.
+    if req.seed.is_some() && crate::commands::sync::cancel_requested() {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err("Sync cancelled".to_string());
+    }
+    // After a failed friend transfer, a fresh temp file: on Windows the old
+    // one can still be open in a write that was cut off, and creating it
+    // again then fails with "access denied".
+    // It must keep the `<ext>.<nanos>.tmp` shape: `diff::is_synccrate_temp`
+    // only knows that one, and a temp it doesn't recognise survives a crash
+    // and gets scanned, backed up and served as content.
+    let tmp_path = if req.seed.is_some() && !from_friend {
+        // +1 so a coarse clock can't hand back the friend temp's name.
+        download_tmp_path_with(&dest_path, nanos_now().max(tmp_nanos + 1))
+    } else {
+        tmp_path
+    };
+    if !from_friend {
+        fetch_from_host(state, &connection, peer_id, &req, &tmp_path).await?;
+    }
+
+    // The user (or the game) may have touched the destination during the download.
+    let unchanged = {
+        let d = dest_path.clone();
+        tokio::task::spawn_blocking(move || destination_unchanged(&d, existing.as_ref()))
+            .await
+            .unwrap_or(false)
+    };
+    if !unchanged {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(match req.policy {
+            ReplacePolicy::MustNotExist => LOCAL_COPY_DIFFERS.to_string(),
+            ReplacePolicy::ReplaceIfHash(_) => LOCAL_CHANGED.to_string(),
+        });
+    }
+
+    // Rename temp file to final destination
+    crate::utils::make_replaceable(&dest_path);
+    if let Err(e) = tokio::fs::rename(&tmp_path, &dest_path).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(e.to_string());
+    }
+    let (d, secs) = (dest_path.clone(), req.modified_secs);
+    let _ = tokio::task::spawn_blocking(move || keep_host_date(&d, secs)).await;
+    Ok(true)
+}
+
+/// The download from the host, into `tmp_path` (`receive_file` checks and
+/// renames it). Removes the temp file on any error.
+async fn fetch_from_host(state: &Arc<Mutex<AppState>>, connection: &Arc<Mutex<PeerStream>>, peer_id: &str, req: &ReceiveRequest<'_>, tmp_path: &std::path::Path) -> Result<(), String> {
     // Hold stream lock for the entire file transfer to prevent message interleaving
     let mut s = lock_stream(&connection, state, peer_id, true).await?;
+    // Checked again once we have it: a download that waited here behind
+    // another (Party mode runs some ahead) must not start after Cancel. The
+    // wait only looks at Cancel when a 1 s slice runs out. A plain download
+    // still finishes the file it was on.
+    if req.seed.is_some() && crate::commands::sync::cancel_requested() {
+        return Err("Sync cancelled".to_string());
+    }
 
     // Send file request
     protocol::send_message(&mut *s, &Message::FileRequest { path: req.remote_path.to_string() }).await?;
@@ -2387,10 +2642,19 @@ pub async fn receive_file(
                 }
                 Message::FileHeader { size, hash, .. } => break (size, hash),
                 Message::Error { message } => return Err(clean_peer_text(&message, 300)),
+                Message::Disconnect => {
+                    note_host_left(peer_id);
+                    return Err("Host disconnected".to_string());
+                }
                 // Leftovers of a file an earlier request gave up on. Failing
                 // here left them in the stream, so every later file in the
                 // sync failed too ("Expected FileHeader").
                 Message::FileChunk { .. } | Message::FileComplete { .. } if leftovers < MAX_LEFTOVER_MESSAGES => {
+                    leftovers += 1;
+                }
+                // The Tray gallery's CC list or the room, answered after
+                // their poll gave up.
+                Message::CcIndexResponse { .. } | Message::RoomStatus { .. } if leftovers < MAX_LEFTOVER_MESSAGES => {
                     leftovers += 1;
                 }
                 _ => return Err("Expected FileHeader".to_string()),
@@ -2420,32 +2684,7 @@ pub async fn receive_file(
         let _ = tokio::fs::remove_file(&tmp_path).await;
         return Err(e);
     }
-    drop(s);
-
-    // The user (or the game) may have touched the destination during the download.
-    let unchanged = {
-        let d = dest_path.clone();
-        tokio::task::spawn_blocking(move || destination_unchanged(&d, existing.as_ref()))
-            .await
-            .unwrap_or(false)
-    };
-    if !unchanged {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        return Err(match req.policy {
-            ReplacePolicy::MustNotExist => LOCAL_COPY_DIFFERS.to_string(),
-            ReplacePolicy::ReplaceIfHash(_) => LOCAL_CHANGED.to_string(),
-        });
-    }
-
-    // Rename temp file to final destination
-    crate::utils::make_replaceable(&dest_path);
-    if let Err(e) = tokio::fs::rename(&tmp_path, &dest_path).await {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        return Err(e.to_string());
-    }
-    let (d, secs) = (dest_path.clone(), req.modified_secs);
-    let _ = tokio::task::spawn_blocking(move || keep_host_date(&d, secs)).await;
-    Ok(true)
+    Ok(())
 }
 
 /// Receive chunks into `tmp_path` and verify size + hash.
@@ -2460,6 +2699,32 @@ pub(crate) async fn receive_file_body(
     expected_hash: &str,
     path: &str,
 ) -> Result<(), (String, bool)> {
+    receive_file_body_limited(s, tmp_path, expected_size, expected_hash, path, None).await
+}
+
+/// A friend transfer cut off for not keeping up (`FriendLimits`).
+pub(crate) const TOO_SLOW: &str = "Too slow";
+
+/// Limits for a body from a friend (Party mode), who is less trusted than
+/// the host: smaller messages, and it must keep making progress.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FriendLimits {
+    pub max_message: usize,
+    /// At least `min_bytes` per `window`, or the transfer is cut off. Low
+    /// enough for any upload limit a friend set; a fixed per-file deadline
+    /// failed every big file under a strict one.
+    pub min_bytes: u64,
+    pub window: std::time::Duration,
+}
+
+pub(crate) async fn receive_file_body_limited(
+    s: &mut PeerStream,
+    tmp_path: &std::path::Path,
+    expected_size: u64,
+    expected_hash: &str,
+    path: &str,
+    limits: Option<FriendLimits>,
+) -> Result<(), (String, bool)> {
     if expected_size > MAX_FILE_SIZE {
         return Err((format!("File too large: {} bytes (max {} bytes)", expected_size, MAX_FILE_SIZE), false));
     }
@@ -2469,9 +2734,27 @@ pub(crate) async fn receive_file_body(
         .map_err(|e| (format!("Failed to create temp file: {}", e), false))?;
     let mut hasher = Sha256::new();
     let mut bytes_written = 0u64;
+    let mut window = (std::time::Instant::now(), 0u64);
 
     loop {
-        let msg = protocol::recv_message(s).await.map_err(|e| (e, false))?;
+        let msg = match limits {
+            None => protocol::recv_message(s).await.map_err(|e| (e, false))?,
+            Some(l) => {
+                if window.0.elapsed() >= l.window {
+                    if bytes_written - window.1 < l.min_bytes {
+                        return Err((TOO_SLOW.to_string(), false));
+                    }
+                    window = (std::time::Instant::now(), bytes_written);
+                }
+                // The whole message within the window: padded ones trickling
+                // in (64 KB per 30 s) passed a first-byte wait.
+                tokio::time::timeout(l.window, protocol::try_recv_message_capped(s, l.window, l.max_message))
+                    .await
+                    .map_err(|_| (TOO_SLOW.to_string(), false))?
+                    .map_err(|e| (e, false))?
+                    .ok_or_else(|| ("Stopped sending".to_string(), false))?
+            }
+        };
         match msg {
             Message::FileChunk { data, compressed, .. } => {
                 let raw_decoded = BASE64.decode(&data).map_err(|e| (e.to_string(), false))?;
@@ -2539,6 +2822,21 @@ pub(crate) async fn drain_until_file_end(s: &mut PeerStream, size: Option<u64>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_temps_are_recognised_for_crash_cleanup() {
+        // The Party-mode host fallback once used `<nanos>.host.tmp`, which
+        // crash recovery missed, so the partial file was scanned as content.
+        let dest = std::path::Path::new("saves/world.sav");
+        let n = nanos_now();
+        for p in [download_tmp_path_with(dest, n), download_tmp_path_with(dest, n + 1)] {
+            let name = p.file_name().unwrap().to_str().unwrap();
+            assert!(crate::sync::diff::is_synccrate_temp(name), "{name}");
+        }
+        assert_ne!(download_tmp_path_with(dest, n), download_tmp_path_with(dest, n + 1));
+        assert!(crate::sync::diff::is_synccrate_temp(download_tmp_path_with(std::path::Path::new("Mods/noext"), n).file_name().unwrap().to_str().unwrap()));
+    }
+
 
     #[test]
     fn received_files_keep_the_hosts_date_when_it_is_plausible() {

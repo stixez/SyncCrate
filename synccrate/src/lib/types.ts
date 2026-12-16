@@ -567,6 +567,7 @@ export type Page =
   | "profiles"
   | "backups"
   | "modpacks"
+  | "tray"
   | "crews"
   | "activity"
   | "settings"
@@ -798,4 +799,65 @@ export interface RestoreResult {
 export interface OutdatedScripts {
   patch_time: number | null;
   paths: string[];
+}
+
+/** A saved Sims 4 household, lot or room (`commands::tray_gallery`). */
+export interface TrayItem {
+  key: string;
+  kind: "household" | "lot" | "room" | null;
+  name: string;
+  description: string;
+  files: string[];
+  size: number;
+  modified: number;
+  has_thumbnail: boolean;
+}
+
+export interface TrayCcFile {
+  path: string;
+  disabled: boolean;
+}
+
+export interface TrayCcView {
+  key: string;
+  /** Your packages this item uses. */
+  used: TrayCcFile[];
+  /** Host packages with CC it uses that you have nowhere. */
+  from_host: string[];
+}
+
+export type HostCc = "none" | "unsupported" | { checked: { files: number } } | { failed: { message: string } };
+
+export interface TrayCcReport {
+  items: TrayCcView[];
+  host: HostCc;
+}
+
+/** One friend's sync, as reported to the host (`crate::room`). */
+export interface RoomProgress {
+  phase: "idle" | "syncing" | "done" | "failed" | "unknown";
+  files_done: number;
+  files_total: number;
+  bytes_done: number;
+  bytes_total: number;
+  /** Of bytes_done, how much came from other friends (Party mode). */
+  from_friends: number;
+}
+
+export interface RoomMember {
+  id: string;
+  name: string;
+  /** Null: an older version, or no report yet. */
+  progress: RoomProgress | null;
+  /** Bytes per second, measured by the host. */
+  speed: number;
+}
+
+export interface RoomView {
+  /** False with an older host: show the plain peer list. */
+  available: boolean;
+  party: boolean;
+  /** Your id in members (empty on the host). */
+  you: string;
+  members: RoomMember[];
 }

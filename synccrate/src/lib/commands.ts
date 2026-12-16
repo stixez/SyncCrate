@@ -3,6 +3,9 @@ import pkg from "../../package.json";
 import { demoCompatIssues, demoExtraFolders, demoModIcon, demoModMetas, demoSharedSaves, isDemoMode } from "./demoData";
 import type {
   ExtraFolder,
+  TrayItem,
+  RoomView,
+  TrayCcReport,
   SharedSavesView,
   IncomingOffer,
   OutgoingOfferView,
@@ -990,4 +993,39 @@ export async function getOutdatedScripts(gameId: string): Promise<import("./type
 /** Stop the running sync after the current file. Resolves false if nothing was syncing. */
 export async function cancelSync(): Promise<boolean> {
   return invoke("cancel_sync");
+}
+
+export async function listTrayItems(): Promise<TrayItem[]> {
+  if (isDemoMode()) return [];
+  return invoke("list_tray_items");
+}
+
+/** The item's picture as a data: URL, or null when none decodes. */
+export async function getTrayThumbnail(key: string): Promise<string | null> {
+  return invoke("get_tray_thumbnail", { key });
+}
+
+/** CC the items use (all when `keys` is null); `refreshHost` asks the host again. */
+export async function checkTrayCc(keys: string[] | null, refreshHost = false): Promise<TrayCcReport> {
+  if (isDemoMode()) return { items: [], host: "none" };
+  return invoke("check_tray_cc", { keys, refreshHost });
+}
+
+/** A sync plan for the host's CC these items are missing; run it like any plan. */
+export async function planTrayCc(keys: string[], peerId?: string): Promise<SyncPlan> {
+  return invoke("plan_tray_cc", { keys, peerId: peerId ?? null });
+}
+
+export async function getRoom(): Promise<RoomView> {
+  if (isDemoMode()) return { available: false, party: true, you: "", members: [] };
+  return invoke("get_room");
+}
+
+export async function getPartyMode(): Promise<boolean> {
+  if (isDemoMode()) return true;
+  return invoke("get_party_mode");
+}
+
+export async function setPartyMode(on: boolean): Promise<void> {
+  return invoke("set_party_mode", { on });
 }

@@ -623,6 +623,7 @@ pub async fn take(state: &Arc<Mutex<AppState>>, app: &Events, crew: &str, game: 
             expected_size: Some(f.size),
             policy,
             modified_secs: (f.modified > 0).then_some(f.modified),
+            seed: None,
         };
         match transfer::receive_file(state, &peer_id, &base, req).await {
             Ok(_) => {

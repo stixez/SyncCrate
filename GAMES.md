@@ -300,4 +300,4 @@
 
 **Steam Workshop mods** (RimWorld, Cities: Skylines, Project Zomboid, Paradox games, Arma 3, tModLoader and others) are kept by Steam in its own folder, outside the game folder, so SyncCrate can't sync them; the Content page says how many you have. Friends subscribe to the same Workshop items, and SyncCrate still syncs everything in the game's own folders.
 
-**LAN party tips:** run the host on wired Ethernet, click **Fix Windows Firewall** on the host before people arrive, and let friends sync in waves (everyone shares the host's upload). Friends can also sync at home the night before using the join code.
+**LAN party tips:** run the host on wired Ethernet, click **Fix Windows Firewall** on the host before people arrive, and leave **Party mode** on (the default): friends who already have a file pass it on to the others, so the whole room can sync at once. Friends can also sync at home the night before using the join code.

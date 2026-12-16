@@ -675,6 +675,7 @@ pub async fn scan_files_inner(
             carry_over_hashes(&mut manifest, &app_state.local_manifest);
         }
         app_state.local_manifest = manifest.clone();
+        app_state.seed_gen += 1;
     }
     Ok(manifest)
 }
@@ -900,6 +901,7 @@ pub(crate) fn set_extra_folder_inner(app_state: &mut AppState, game_id: &str, ct
         if app_state.active_game == game_id {
             // Its files' paths now point somewhere else.
             app_state.local_manifest = FileManifest::default();
+            app_state.seed_gen += 1;
         }
     }
     save_game_config(app_state);
@@ -991,6 +993,7 @@ pub async fn set_game_path(
     {
         // Manifest paths were relative to the old folder.
         app_state.local_manifest = FileManifest::default();
+        app_state.seed_gen += 1;
     }
     let is_active = app_state.active_game == game_id;
     {
@@ -1050,6 +1053,7 @@ pub async fn set_active_game(
         // The manifest belongs to the previous game; don't keep serving/syncing
         // it against the new game's path until a rescan replaces it.
         app_state.local_manifest = FileManifest::default();
+        app_state.seed_gen += 1;
     }
     app_state.active_game = game_id;
     if changed {
