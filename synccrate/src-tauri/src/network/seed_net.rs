@@ -67,8 +67,13 @@ pub const RECEIVE_LIMITS: crate::network::transfer::FriendLimits = crate::networ
 };
 /// A friend this many times slower than the host has been this sync is cut
 /// off and not asked again: the sync waits on the file it's sending, so a
-/// slow friend made Party mode slower than the host alone.
-const SLOWER_THAN_HOST: u64 = 4;
+/// slow friend made Party mode slower than the host alone. Generous on
+/// purpose: the host's speed is counted in file bytes and it may send them
+/// compressed (~3:1 for saves), while a friend sends them plain and splits
+/// its upload over `seed::MAX_UPLOADS` transfers. A quarter dropped healthy
+/// friends; this only catches one far behind (a 512 KB/s Wi-Fi friend next
+/// to a 100 MB/s wired host).
+const SLOWER_THAN_HOST: u64 = 16;
 /// Host downloads measured before that comparison counts (small files are
 /// mostly latency and understate the host).
 const HOST_SAMPLE: u64 = 8 * 1024 * 1024;
@@ -274,13 +279,14 @@ fn is_direct_lan(conn: &iroh::endpoint::Connection) -> bool {
 }
 
 /// `is_direct_lan`, giving a fresh connection `DIRECT_WAIT` to get there.
+/// False at once for a connection that's closed (refused) meanwhile.
 async fn settles_direct_lan(conn: &iroh::endpoint::Connection) -> bool {
     let started = std::time::Instant::now();
     loop {
         if is_direct_lan(conn) {
             return true;
         }
-        if started.elapsed() >= DIRECT_WAIT {
+        if conn.close_reason().is_some() || started.elapsed() >= DIRECT_WAIT {
             return false;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -554,7 +560,7 @@ impl SeedSession {
         h.1 += took;
     }
 
-    /// `RECEIVE_LIMITS`, raised to a quarter of the host's speed once it's known.
+    /// `RECEIVE_LIMITS`, raised to `1/SLOWER_THAN_HOST` of the host's speed once it's known.
     fn limits(&self) -> crate::network::transfer::FriendLimits {
         let (bytes, took) = *self.host.lock().unwrap_or_else(|e| e.into_inner());
         let mut l = RECEIVE_LIMITS;
@@ -597,6 +603,11 @@ impl SeedSession {
             .map_err(|_| fail("timed out"))?
             .map_err(|e| fail(e.to_string()))?;
         if !settles_direct_lan(&conn).await {
+            // Refused before a path was chosen (slots full, roster behind):
+            // busy, as after one; it was counted as a failure here.
+            if refused(&conn) {
+                return Err(busy("refused"));
+            }
             conn.close(2u32.into(), b"not a direct LAN path");
             return Err(fail("not a direct LAN path"));
         }
@@ -861,15 +872,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_friend_must_keep_up_with_a_quarter_of_the_host() {
+    fn a_friend_must_keep_up_with_a_sixteenth_of_the_host() {
         let w = Duration::from_secs(10);
         // Not enough of the host measured yet: no extra floor.
         assert_eq!(min_window_bytes(HOST_SAMPLE - 1, Duration::from_secs(1), w), 0);
         assert_eq!(min_window_bytes(HOST_SAMPLE, Duration::ZERO, w), 0);
-        // 100 MB/s host: 1 GB per 10 s window, a quarter of it required.
-        assert_eq!(min_window_bytes(100_000_000, Duration::from_secs(1), w), 250_000_000);
+        // 100 MB/s host: 1 GB per 10 s window, a sixteenth of it required.
+        assert_eq!(min_window_bytes(100_000_000, Duration::from_secs(1), w), 62_500_000);
         // A slow host asks little of friends.
-        assert_eq!(min_window_bytes(10_000_000, Duration::from_secs(100), w), 250_000);
+        assert_eq!(min_window_bytes(16_000_000, Duration::from_secs(100), w), 100_000);
     }
 
     #[test]
