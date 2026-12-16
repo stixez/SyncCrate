@@ -5,13 +5,13 @@ Didn't find your answer? Ask in #help on the [SyncCrate Discord](https://discord
 <details>
 <summary><strong>Does it work at a LAN party with no internet?</strong></summary>
 
-Yes. On a local network SyncCrate finds hosts with mDNS and UDP broadcast and syncs PC to PC at 100–900 MB/s. Friends pick the host under **Scan for Hosts** or use Connect by IP.
+Yes. On a local network SyncCrate finds hosts with mDNS and UDP broadcast and syncs PC to PC at 100–900 MB/s. Friends pick the host under **Scan for Hosts** or use Connect by IP. With **Party mode** (on by default), friends who already have a file pass it on to the others, so a room full of people syncs much faster.
 </details>
 
 <details>
 <summary><strong>How many friends can sync from one host?</strong></summary>
 
-There's no fixed limit. Each friend syncs independently, whenever they're ready, so people can join halfway through the evening. The host's upload is the bottleneck: friends syncing at the same time share it.
+Up to 8 friends at once, or 16 with **Party mode** on (the switch in the host's **Who's connected** panel, on by default). Each friend syncs independently, whenever they're ready, so people can join halfway through the evening. The host's upload is the bottleneck: friends syncing at the same time share it. In Party mode, friends on the same local network also pass files on to each other, so the host isn't the only one sending.
 </details>
 
 <details>
