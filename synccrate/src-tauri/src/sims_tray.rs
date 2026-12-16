@@ -235,6 +235,16 @@ pub struct CcIndexFile {
 pub struct CcIndex {
     pub files: Vec<String>,
     entries: Vec<(u64, u32)>,
+    /// One bit per id hash: `referenced_ids` asks about every byte offset of
+    /// every Tray file, and a binary search for each made a real Tray folder
+    /// (37 MB, 86 items, 4k CC packages) take 14 s to match.
+    filter: Vec<u64>,
+}
+
+const FILTER_BITS: u32 = 24;
+
+fn filter_bit(id: u64) -> usize {
+    (id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - FILTER_BITS)) as usize
 }
 
 impl CcIndex {
@@ -261,6 +271,13 @@ impl CcIndex {
             index.entries.extend(ids.into_iter().map(|id| (id, n)));
         }
         index.entries.sort_unstable();
+        if !index.entries.is_empty() {
+            index.filter = vec![0u64; (1usize << FILTER_BITS) / 64];
+            for &(id, _) in &index.entries {
+                let b = filter_bit(id);
+                index.filter[b / 64] |= 1 << (b % 64);
+            }
+        }
         index
     }
 
@@ -271,6 +288,13 @@ impl CcIndex {
     }
 
     pub fn contains(&self, id: u64) -> bool {
+        if self.filter.is_empty() {
+            return false;
+        }
+        let b = filter_bit(id);
+        if self.filter[b / 64] & (1 << (b % 64)) == 0 {
+            return false;
+        }
         !self.range(id).is_empty()
     }
 

@@ -499,4 +499,74 @@ mod tests {
         assert_eq!(got[0].files.len(), 2);
         assert!(got[0].has_thumbnail);
     }
+
+    /// The gallery on a real Sims 4 folder, read only (it walks the folder
+    /// itself instead of scanning, which can create folders):
+    /// `SYNCCRATE_REAL_SIMS4=<folder> ~/.synccrate_test.sh real_sims4 -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn real_sims4_folder() {
+        let Ok(base) = std::env::var("SYNCCRATE_REAL_SIMS4") else { return };
+        let walk = |sub: &str, keep: &dyn Fn(&str) -> bool| -> Vec<FileInfo> {
+            walkdir::WalkDir::new(Path::new(&base).join(sub))
+                .into_iter()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_type().is_file())
+                .filter_map(|e| {
+                    let rel = e.path().strip_prefix(&base).ok()?.to_string_lossy().replace('\\', "/");
+                    let md = e.metadata().ok()?;
+                    let modified = md.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+                    keep(&rel).then(|| FileInfo { relative_path: rel, size: md.len(), hash: String::new(), modified, file_type: String::new() })
+                })
+                .collect()
+        };
+        let t = std::time::Instant::now();
+        let tray = walk("Tray", &|_| true);
+        let mods = walk("Mods", &|p| crate::mod_meta::is_package(p));
+        eprintln!("walked: {} tray files, {} packages in {:.1?}", tray.len(), mods.len(), t.elapsed());
+
+        let t = std::time::Instant::now();
+        let list = items(&base, &tray);
+        eprintln!("items: {} in {:.1?}", list.len(), t.elapsed());
+        let mut kinds = std::collections::BTreeMap::new();
+        for i in &list {
+            *kinds.entry(format!("{:?}", i.kind)).or_insert(0) += 1;
+        }
+        eprintln!("kinds: {kinds:?}");
+        let unnamed = list.iter().filter(|i| i.name.trim().is_empty()).count();
+        eprintln!("unnamed: {unnamed}; first names: {:?}", list.iter().take(8).map(|i| i.name.as_str()).collect::<Vec<_>>());
+
+        let paths: Vec<String> = tray.iter().map(|f| f.relative_path.clone()).collect();
+        let groups = sims_tray::group(&paths);
+        let (mut with_thumbs, mut decoded) = (0, 0);
+        for g in groups.iter().filter(|g| g.item.is_some()) {
+            if g.thumbs.is_empty() {
+                continue;
+            }
+            with_thumbs += 1;
+            if g.thumbs.iter().any(|t| read_capped(&Path::new(&base).join(t), sims_tray::MAX_TRAY_FILE_BYTES).and_then(|b| sims_tray::decode_thumbnail(&b)).is_some()) {
+                decoded += 1;
+            }
+        }
+        eprintln!("thumbnails: {decoded} of {with_thumbs} items with thumbnail files decode");
+
+        let t = std::time::Instant::now();
+        let local = local_index(&base, &mods);
+        eprintln!("CC index: {} packages with CC ids in {:.1?}", local.files.len(), t.elapsed());
+        let local_paths: HashSet<String> = mods.iter().map(|f| crate::sync::diff::match_key(&f.relative_path)).collect();
+        let t = std::time::Instant::now();
+        let mut uses: Vec<(String, usize)> = Vec::new();
+        for g in groups.iter().filter(|g| g.item.is_some()) {
+            let data: Vec<Vec<u8>> = g.data.iter().filter_map(|d| read_capped(&Path::new(&base).join(d), sims_tray::MAX_TRAY_FILE_BYTES)).collect();
+            let v = match_item(key_of(g), &data, &local, None, &local_paths);
+            assert!(v.from_host.is_empty(), "no host: nothing from it");
+            let name = list.iter().find(|i| i.key == v.key).map(|i| i.name.clone()).unwrap_or_default();
+            uses.push((name, v.used.len()));
+        }
+        eprintln!("matched {} items in {:.1?}", uses.len(), t.elapsed());
+        let none = uses.iter().filter(|(_, n)| *n == 0).count();
+        uses.sort_by(|a, b| b.1.cmp(&a.1));
+        eprintln!("items using no CC: {none}; most CC: {:?}", &uses[..uses.len().min(6)]);
+        assert_eq!(uses.len(), list.len(), "every listed item was matched");
+    }
 }
