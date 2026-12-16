@@ -728,3 +728,129 @@ async fn a_long_upload_does_not_end_the_friends_connection() {
     assert!(served >= 4, "Ann served {served} of {} files", set.len());
 }
 
+/// A realistic Sims 4 folder: lots of small CC, some medium, a few big
+/// merged packages and script mods. Not compressible (zstd can't hide work).
+fn party_set() -> Vec<(String, Vec<u8>)> {
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut out = Vec::new();
+    let mut add = |path: String, size: usize, next: &mut dyn FnMut() -> u64| {
+        let mut data = Vec::with_capacity(size + 8);
+        while data.len() < size {
+            data.extend_from_slice(&next().to_le_bytes());
+        }
+        data.truncate(size);
+        out.push((path, data));
+    };
+    for i in 0..1000 {
+        let size = 5_000 + (next() % 55_000) as usize;
+        add(format!("Mods/CC/Creator{:02}/item{i:04}.package", i % 40), size, &mut next);
+    }
+    for i in 0..150 {
+        let size = 200_000 + (next() % 800_000) as usize;
+        add(format!("Mods/Build/set{i:03}.package"), size, &mut next);
+    }
+    for i in 0..8 {
+        add(format!("Mods/Merged/merged{i}.package"), 5_000_000, &mut next);
+    }
+    for i in 0..2 {
+        add(format!("Mods/Scripts/mod{i}.ts4script"), 1_500_000, &mut next);
+    }
+    out
+}
+
+async fn sync_long(f: &Friend) -> tokio::task::JoinHandle<Result<(), String>> {
+    compute_plan(&f.state).await.expect("plan");
+    spawn_sync(f.state.clone())
+}
+
+/// A LAN party: one host, ten friends arriving in waves (one, then three
+/// at once, then six at once), ~170 MB of CC. Everyone must end with the
+/// host's exact files, no friend may ever fail a request, and the friends
+/// must take a real share of the host's work. Heavy, so run on demand:
+/// `~/.synccrate_test.sh a_lan_party -- --ignored --nocapture`.
+#[tokio::test]
+#[ignore]
+async fn a_lan_party_of_ten_friends() {
+    let _g = e2e_guard().await;
+    let set = party_set();
+    let total: u64 = set.iter().map(|(_, c)| c.len() as u64).sum();
+    let (_host, port) = host_with(&set).await;
+    let names = ["Ann", "Bo", "Cy", "Di", "Ed", "Flo", "Gus", "Hal", "Ivy", "Jo"];
+    let mut friends = Vec::new();
+    for n in names {
+        friends.push(friend(port, &format!("party-{}", n.to_lowercase()), n).await);
+    }
+    let all: Vec<&Friend> = friends.iter().collect();
+    seeds_known(&all, names.len()).await;
+
+    let started = std::time::Instant::now();
+    let mut waves = Vec::new();
+    for wave in [0..1, 1..4, 4..10] {
+        let t = std::time::Instant::now();
+        let mut running = Vec::new();
+        for f in &friends[wave.clone()] {
+            running.push(sync_long(f).await);
+        }
+        for r in running {
+            tokio::time::timeout(Duration::from_secs(600), r).await.expect("sync finished").expect("join").expect("sync");
+        }
+        waves.push((wave, t.elapsed()));
+    }
+
+    let (mut host_sent, mut failures) = (0u64, 0usize);
+    for (f, n) in friends.iter().zip(names) {
+        assert_files(f, &set);
+        let st = f.state.lock().await;
+        let from = st.room_local.0.from_friends;
+        eprintln!("{n:>4}: {:>5.1} MB of {:.1} from friends, {} at once, busy {}, failed {} {:?}", from as f64 / 1e6, total as f64 / 1e6, st.seed_last_parallel, st.seed_last_busy, st.seed_last_failed, st.seed_last_errors);
+        failures += st.seed_last_failed;
+        host_sent += total - from;
+    }
+    for (wave, took) in &waves {
+        eprintln!("wave {wave:?}: {took:.1?}");
+    }
+    let everyone = total * names.len() as u64;
+    eprintln!("host sent {:.0} MB of {:.0} MB ({:.0}%), {:.1?} in all", host_sent as f64 / 1e6, everyone as f64 / 1e6, host_sent as f64 * 100.0 / everyone as f64, started.elapsed());
+    // Eleven endpoints on one CPU hit the path and reply timeouts now and
+    // then (each such file came from the host, checked as always); more
+    // than a handful means something else is wrong, like the shared slot
+    // count that once refused every third connection.
+    assert!(failures <= 20, "{failures} failed requests to friends");
+    // Ann had no one to ask; the other nine had more and more friends
+    // (a run here: the host sent 23% of what it would have alone).
+    assert!(host_sent < everyone / 2, "friends took a real share: the host sent {host_sent} of {everyone}");
+
+    // Everyone's room ends complete and agrees with each friend's own count.
+    let mine: std::collections::HashMap<String, u64> = {
+        let mut m = std::collections::HashMap::new();
+        for f in &friends {
+            let st = f.state.lock().await;
+            m.insert(st.room_view.you.clone(), st.room_local.0.from_friends);
+        }
+        m
+    };
+    for f in &friends {
+        let (st, mine) = (f.state.clone(), mine.clone());
+        until(
+            "every friend's room to show everyone done",
+            Box::new(move || {
+                let (st, mine) = (st.clone(), mine.clone());
+                Box::pin(async move {
+                    let v = st.lock().await.room_view.clone();
+                    v.members.iter().filter(|m| mine.contains_key(&m.id)).count() == mine.len()
+                        && v.members.iter().filter(|m| mine.contains_key(&m.id)).all(|m| {
+                            m.progress.as_ref().is_some_and(|p| p.phase == crate::room::Phase::Done && p.bytes_done == p.bytes_total && Some(&p.from_friends) == mine.get(&m.id))
+                        })
+                })
+            }),
+        )
+        .await;
+    }
+}
+

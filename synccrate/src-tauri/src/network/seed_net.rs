@@ -50,6 +50,9 @@ const NOT_IN_ROOM: &str = "not in this room";
 /// frees up, a roster catches up), so the asker treats them like busy.
 const CLOSE_NOT_IN_ROOM: u32 = 1;
 const CLOSE_BUSY: u32 = 3;
+/// Closed for being idle: the asker may have sent a request just as it
+/// closed, and dials again instead of counting a failure.
+const CLOSE_IDLE: u32 = 4;
 /// A friend transfer must keep moving, or it's cut off (and the file comes
 /// from the host): a friend trickling a byte every few seconds must not hold
 /// up a sync, or an upload slot, for ever. Progress, not a deadline per
@@ -72,25 +75,30 @@ const HOST_SAMPLE: u64 = 8 * 1024 * 1024;
 /// A write the reader doesn't take for this long: it stopped reading.
 const SEND_STALL: Duration = Duration::from_secs(15);
 /// How long a new connection may take to settle on a direct LAN path (it
-/// can start on a relay and move over).
-const DIRECT_WAIT: Duration = Duration::from_secs(2);
+/// can start on a relay and move over). Longer in tests: ten friends
+/// hashing in one process can hold a loopback path up for seconds.
+const DIRECT_WAIT: Duration = if cfg!(test) { Duration::from_secs(10) } else { Duration::from_secs(2) };
 
-static SERVED: std::sync::Mutex<Option<HashMap<String, usize>>> = std::sync::Mutex::new(None);
+/// Connections served, by (our endpoint, friend). Our endpoint is part of
+/// the key because tests run many friends in one process: one shared count
+/// made the third friend Ann dialled refuse her as "full".
+static SERVED: std::sync::Mutex<Option<HashMap<(String, String), usize>>> = std::sync::Mutex::new(None);
 
 /// A served connection's slot, released when it ends.
-struct Slot(String);
+struct Slot((String, String));
 
 impl Slot {
-    fn take(node: &str) -> Option<Slot> {
+    fn take(us: &str, node: &str) -> Option<Slot> {
         let mut map = SERVED.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
-        let total: usize = map.values().sum();
-        let mine = map.get(node).copied().unwrap_or(0);
+        let total: usize = map.iter().filter(|((u, _), _)| u == us).map(|(_, n)| n).sum();
+        let key = (us.to_string(), node.to_string());
+        let mine = map.get(&key).copied().unwrap_or(0);
         if total >= MAX_SERVED_CONNECTIONS || mine >= MAX_CONNECTIONS_PER_FRIEND {
             return None;
         }
-        *map.entry(node.to_string()).or_default() += 1;
-        Some(Slot(node.to_string()))
+        *map.entry(key.clone()).or_default() += 1;
+        Some(Slot(key))
     }
 }
 
@@ -287,7 +295,8 @@ pub async fn serve(conn: iroh::endpoint::Connection, state: Arc<Mutex<AppState>>
         conn.close(CLOSE_NOT_IN_ROOM.into(), NOT_IN_ROOM.as_bytes());
         return;
     }
-    let Some(_slot) = Slot::take(&remote) else {
+    let us = state.lock().await.seed_ep.as_ref().map(|ep| crate::crews::node_id_hex(&ep.id())).unwrap_or_default();
+    let Some(_slot) = Slot::take(&us, &remote) else {
         conn.close(CLOSE_BUSY.into(), b"busy");
         return;
     };
@@ -310,7 +319,7 @@ pub async fn serve(conn: iroh::endpoint::Connection, state: Arc<Mutex<AppState>>
                 _ = tokio::time::sleep(IDLE) => {
                     // Only our own permit taken: nothing is running.
                     if streams.available_permits() + 1 >= MAX_STREAMS_PER_CONNECTION {
-                        conn.close(0u32.into(), b"idle");
+                        conn.close(CLOSE_IDLE.into(), b"idle");
                         return;
                     }
                 }
@@ -463,6 +472,10 @@ fn busy(message: impl Into<String>) -> FetchError {
 
 /// The friend closed the connection at once with a reason that passes
 /// (slots full, roster behind ours).
+fn closed_with(conn: &iroh::endpoint::Connection, code: u32) -> bool {
+    matches!(conn.close_reason(), Some(iroh::endpoint::ConnectionError::ApplicationClosed(c)) if c.error_code == code.into())
+}
+
 fn refused(conn: &iroh::endpoint::Connection) -> bool {
     matches!(conn.close_reason(), Some(iroh::endpoint::ConnectionError::ApplicationClosed(c))
         if c.error_code == CLOSE_BUSY.into() || c.error_code == CLOSE_NOT_IN_ROOM.into())
@@ -494,6 +507,8 @@ pub struct SeedSession {
     pub busy: std::sync::atomic::AtomicUsize,
     /// Strikes and give-ups (tests: a healthy friend never gets one).
     pub failed: std::sync::atomic::AtomicUsize,
+    /// Why, for the log (and tests): the first few only.
+    pub errors: std::sync::Mutex<Vec<String>>,
     /// Host downloads this sync: bytes and time, for `limits`.
     host: std::sync::Mutex<(u64, Duration)>,
 }
@@ -522,6 +537,7 @@ impl SeedSession {
                 max_in_flight: std::sync::atomic::AtomicUsize::new(0),
                 busy: std::sync::atomic::AtomicUsize::new(0),
                 failed: std::sync::atomic::AtomicUsize::new(0),
+                errors: std::sync::Mutex::new(Vec::new()),
                 host: std::sync::Mutex::new((0, Duration::ZERO)),
             })
         })
@@ -546,8 +562,17 @@ impl SeedSession {
         l
     }
 
-    fn give_up_on(&self, node: &str) {
+    fn note_failure(&self, what: String) {
         self.failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        log::info!("Party mode: {what}");
+        let mut e = self.errors.lock().unwrap_or_else(|e| e.into_inner());
+        if e.len() < 20 {
+            e.push(what);
+        }
+    }
+
+    fn give_up_on(&self, node: &str, why: &str) {
+        self.note_failure(format!("gave up on {}: {why}", &node[..node.len().min(8)]));
         self.dead.lock().unwrap_or_else(|e| e.into_inner()).insert(node.to_string());
         self.planner().drop_friend(node);
     }
@@ -585,22 +610,38 @@ impl SeedSession {
 
     async fn ask(&self, friend: &SeedInfo, request: Message) -> Result<(PeerStream, Message), FetchError> {
         tokio::time::timeout(ASK_DEADLINE, async {
-            let conn = self.connection(friend).await?;
+            match self.ask_once(friend, &request).await {
+                // It closed the connection as idle just as we used it: a
+                // fresh one (`connection` dials again for a closed one).
+                Err((e, Some(conn))) if closed_with(&conn, CLOSE_IDLE) => {
+                    log::debug!("Party mode: friend closed an idle connection ({}); asking again", e.message);
+                    self.ask_once(friend, &request).await.map_err(|(e, _)| e)
+                }
+                r => r.map_err(|(e, _)| e),
+            }
+        })
+        .await
+        .map_err(|_| fail("too slow"))?
+    }
+
+    /// One try at `ask`; on failure, the connection it used (if it got one).
+    async fn ask_once(&self, friend: &SeedInfo, request: &Message) -> Result<(PeerStream, Message), (FetchError, Option<iroh::endpoint::Connection>)> {
+        {
+            let conn = self.connection(friend).await.map_err(|e| (e, None))?;
             let result = async {
                 let (send, recv) = tokio::time::timeout(REPLY_WAIT, conn.open_bi()).await.map_err(|_| fail("timed out")).and_then(|r| r.map_err(|e| fail(e.to_string())))?;
                 let mut s = PeerStream::iroh(conn.clone(), send, recv);
-                protocol::send_message(&mut s, &request).await.map_err(fail)?;
+                protocol::send_message(&mut s, request).await.map_err(fail)?;
                 let reply = protocol::try_recv_message_capped(&mut s, REPLY_WAIT, MAX_SEED_MESSAGE).await.map_err(fail)?.ok_or_else(|| fail("no answer"))?;
                 Ok::<_, FetchError>((s, reply))
             }
             .await;
             match result {
-                Err(e) if refused(&conn) => Err(busy(e.message)),
-                r => r,
+                Err(e) if refused(&conn) => Err((busy(e.message), Some(conn))),
+                Err(e) => Err((e, Some(conn))),
+                Ok(r) => Ok(r),
             }
-        })
-        .await
-        .map_err(|_| fail("too slow"))?
+        }
     }
 
     /// Whether `refresh_have` would ask now (building its list costs a pass
@@ -667,7 +708,7 @@ impl SeedSession {
             let bits = match result {
                 // Refused for now (slots full, roster behind): next round.
                 Err(e) if e.busy => continue,
-                Ok((_, Message::SeedHave { bits })) => seed::decode_bits(&bits, prefixes.len()),
+                Ok((_, Message::SeedHave { ref bits })) => seed::decode_bits(bits, prefixes.len()),
                 // Mid-rotation of the room's secret (someone just left): it
                 // or we have the new one first. Ask again next round.
                 Ok((_, Message::Error { message })) if message == NOT_IN_ROOM => continue,
@@ -678,7 +719,13 @@ impl SeedSession {
                     let have = prefixes.iter().zip(bits).filter(|(_, b)| *b).map(|(p, _)| *p).collect();
                     self.planner().set_have(&friend.node, have);
                 }
-                None => self.give_up_on(&friend.node),
+                None => {
+                    let why = match &result {
+                        Err(e) => e.message.clone(),
+                        Ok(_) => "unexpected answer".to_string(),
+                    };
+                    self.give_up_on(&friend.node, &why)
+                }
             }
         }
     }
@@ -736,12 +783,12 @@ impl SeedSession {
                     // Far behind the host (or trickling): the rest comes from
                     // the host or other friends.
                     self.planner().failed(node, file, false);
-                    self.give_up_on(node);
+                    self.give_up_on(node, "too slow");
                 } else if e.gone {
                     self.planner().gone(node, file);
                 } else {
                     if !e.busy {
-                        self.failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        self.note_failure(format!("{} from {}: {}", label, &node[..node.len().min(8)], e.message));
                     }
                     self.planner().failed(node, file, e.busy);
                 }

@@ -1211,6 +1211,7 @@ async fn run_sync(
         st.seed_last_parallel = s.max_in_flight.load(std::sync::atomic::Ordering::SeqCst);
         st.seed_last_busy = s.busy.load(std::sync::atomic::Ordering::SeqCst);
         st.seed_last_failed = s.failed.load(std::sync::atomic::Ordering::SeqCst);
+        st.seed_last_errors = s.errors.lock().unwrap_or_else(|e| e.into_inner()).clone();
     }
     // Every download started ahead is booked at its turn; one left over
     // would mean a file written outside the undo record, so wait for it
