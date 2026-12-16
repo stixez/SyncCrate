@@ -11,7 +11,7 @@ Yes. On a local network SyncCrate finds hosts with mDNS and UDP broadcast and sy
 <details>
 <summary><strong>How many friends can sync from one host?</strong></summary>
 
-Up to 8 friends at once, or 16 with **Party mode** on (the switch in the host's **Who's connected** panel, on by default). Each friend syncs independently, whenever they're ready, so people can join halfway through the evening. The host's upload is the bottleneck: friends syncing at the same time share it. In Party mode, friends on the same local network also pass files on to each other, so the host isn't the only one sending.
+Up to 8 friends at once, or 16 with **Party mode** on (the switch in the host's **Who's connected** panel, on by default). Each friend syncs independently, whenever they're ready, so people can join halfway through the evening. Without Party mode, the host's upload is the bottleneck: friends syncing at the same time share it. In Party mode, friends on the same local network also pass files on to each other, so the host isn't the only one sending and the whole room can sync at once.
 </details>
 
 <details>
