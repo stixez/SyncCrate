@@ -980,7 +980,8 @@ async fn run_sync(
                         while ahead.values().any(|(k, _, t)| *k == key && !t.is_finished()) {
                             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                         }
-                        transfer::receive_file(
+                        let started = std::time::Instant::now();
+                        let r = transfer::receive_file(
                             &state_arc,
                             peer_id,
                             base_path,
@@ -994,14 +995,26 @@ async fn run_sync(
                                 seed: friend.as_ref().map(|h| (h.session.as_ref(), h.node.as_str())),
                             },
                         )
-                        .await
+                        .await;
+                        // The host's speed, which a friend must keep up with
+                        // (`SeedSession::limits`). Only real downloads count.
+                        if let (Some(session), None, Ok(true)) = (&seeds, &friend, &r) {
+                            session.host_done(file_info.size, started.elapsed());
+                        }
+                        r
                     }
                 };
                 drop(friend);
                 // Friends in a Party-mode room can get it from us now, before
-                // a rescan has its hash.
-                if seeds.is_some() && result.is_ok() && !file_info.hash.is_empty() {
-                    state.lock().await.seedable.insert(file_info.hash.clone(), local_path.clone());
+                // a rescan has its hash. Whenever we're in one, not only when
+                // someone else seeds: the first friend to sync (alone) used to
+                // record nothing, so friends who came later got it all from
+                // the host.
+                if result.is_ok() && !file_info.hash.is_empty() {
+                    let mut st = state.lock().await;
+                    if crate::network::seed_net::our_seed(&st).is_some() {
+                        st.seedable.insert(file_info.hash.clone(), local_path.clone());
+                    }
                 }
                 match result {
                     // Already there with the right content: nothing was
@@ -1197,6 +1210,7 @@ async fn run_sync(
         let mut st = state.lock().await;
         st.seed_last_parallel = s.max_in_flight.load(std::sync::atomic::Ordering::SeqCst);
         st.seed_last_busy = s.busy.load(std::sync::atomic::Ordering::SeqCst);
+        st.seed_last_failed = s.failed.load(std::sync::atomic::Ordering::SeqCst);
     }
     // Every download started ahead is booked at its turn; one left over
     // would mean a file written outside the undo record, so wait for it

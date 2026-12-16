@@ -477,6 +477,8 @@ pub struct AppState {
     pub seed_last_parallel: usize,
     /// ...and how many times a friend answered "busy".
     pub seed_last_busy: usize,
+    /// ...and how many times one failed (a strike or a give-up).
+    pub seed_last_failed: usize,
     /// Host: the room's secret for Party mode (`RoomStatus::token`).
     pub room_token: String,
     /// `seed_addrs` come from this PC's interfaces (kept current), not a test.
@@ -628,6 +630,7 @@ impl Default for AppState {
             seed_gen: 0,
             seed_last_parallel: 0,
             seed_last_busy: 0,
+            seed_last_failed: 0,
             room_token: crate::room::new_token(),
             seed_addrs_auto: false,
             #[cfg(test)]

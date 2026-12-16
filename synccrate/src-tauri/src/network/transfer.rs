@@ -2456,6 +2456,16 @@ fn destination_unchanged(dest: &std::path::Path, before: Option<&ExistingFile>) 
 /// hashing a multi-GB file first).
 const FILE_HEADER_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 
+fn nanos_now() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
+}
+
+/// `<name>.<ext>.<nanos>.tmp` next to the destination: the one download-temp
+/// shape `diff::is_synccrate_temp` recognises (and crash recovery removes).
+fn download_tmp_path_with(dest_path: &std::path::Path, nanos: u128) -> std::path::PathBuf {
+    dest_path.with_extension(format!("{}.{}.tmp", dest_path.extension().and_then(|e| e.to_str()).unwrap_or(""), nanos))
+}
+
 pub async fn receive_file(
     state: &Arc<Mutex<AppState>>,
     peer_id: &str,
@@ -2511,17 +2521,8 @@ pub async fn receive_file(
     }
 
     // Atomic write: stream chunks to temp file, then rename
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let tmp_path = dest_path.with_extension(
-        format!(
-            "{}.{}.tmp",
-            dest_path.extension().and_then(|e| e.to_str()).unwrap_or(""),
-            unique,
-        ),
-    );
+    let tmp_nanos = nanos_now();
+    let tmp_path = download_tmp_path_with(&dest_path, tmp_nanos);
 
     // Party mode: a friend first, if one has it (the same checks apply:
     // size and hash against the host's list, then the same rename below).
@@ -2544,7 +2545,15 @@ pub async fn receive_file(
     // After a failed friend transfer, a fresh temp file: on Windows the old
     // one can still be open in a write that was cut off, and creating it
     // again then fails with "access denied".
-    let tmp_path = if req.seed.is_some() && !from_friend { tmp_path.with_extension("host.tmp") } else { tmp_path };
+    // It must keep the `<ext>.<nanos>.tmp` shape: `diff::is_synccrate_temp`
+    // only knows that one, and a temp it doesn't recognise survives a crash
+    // and gets scanned, backed up and served as content.
+    let tmp_path = if req.seed.is_some() && !from_friend {
+        // +1 so a coarse clock can't hand back the friend temp's name.
+        download_tmp_path_with(&dest_path, nanos_now().max(tmp_nanos + 1))
+    } else {
+        tmp_path
+    };
     if !from_friend {
         fetch_from_host(state, &connection, peer_id, &req, &tmp_path).await?;
     }
@@ -2687,6 +2696,9 @@ pub(crate) async fn receive_file_body(
     receive_file_body_limited(s, tmp_path, expected_size, expected_hash, path, None).await
 }
 
+/// A friend transfer cut off for not keeping up (`FriendLimits`).
+pub(crate) const TOO_SLOW: &str = "Too slow";
+
 /// Limits for a body from a friend (Party mode), who is less trusted than
 /// the host: smaller messages, and it must keep making progress.
 #[derive(Debug, Clone, Copy)]
@@ -2724,7 +2736,7 @@ pub(crate) async fn receive_file_body_limited(
             Some(l) => {
                 if window.0.elapsed() >= l.window {
                     if bytes_written - window.1 < l.min_bytes {
-                        return Err(("Too slow".to_string(), false));
+                        return Err((TOO_SLOW.to_string(), false));
                     }
                     window = (std::time::Instant::now(), bytes_written);
                 }
@@ -2732,7 +2744,7 @@ pub(crate) async fn receive_file_body_limited(
                 // in (64 KB per 30 s) passed a first-byte wait.
                 tokio::time::timeout(l.window, protocol::try_recv_message_capped(s, l.window, l.max_message))
                     .await
-                    .map_err(|_| ("Too slow".to_string(), false))?
+                    .map_err(|_| (TOO_SLOW.to_string(), false))?
                     .map_err(|e| (e, false))?
                     .ok_or_else(|| ("Stopped sending".to_string(), false))?
             }
@@ -2804,6 +2816,21 @@ pub(crate) async fn drain_until_file_end(s: &mut PeerStream, size: Option<u64>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_temps_are_recognised_for_crash_cleanup() {
+        // The Party-mode host fallback once used `<nanos>.host.tmp`, which
+        // crash recovery missed, so the partial file was scanned as content.
+        let dest = std::path::Path::new("saves/world.sav");
+        let n = nanos_now();
+        for p in [download_tmp_path_with(dest, n), download_tmp_path_with(dest, n + 1)] {
+            let name = p.file_name().unwrap().to_str().unwrap();
+            assert!(crate::sync::diff::is_synccrate_temp(name), "{name}");
+        }
+        assert_ne!(download_tmp_path_with(dest, n), download_tmp_path_with(dest, n + 1));
+        assert!(crate::sync::diff::is_synccrate_temp(download_tmp_path_with(std::path::Path::new("Mods/noext"), n).file_name().unwrap().to_str().unwrap()));
+    }
+
 
     #[test]
     fn received_files_keep_the_hosts_date_when_it_is_plausible() {

@@ -575,7 +575,10 @@ async fn after_cancel_queued_host_fallbacks_do_not_download() {
 async fn friends_keep_passing_files_on_after_someone_leaves_mid_sync() {
     let _g = e2e_guard().await;
     // Slow enough that the sync is still running when Cy leaves.
-    crate::network::limiter::set_rate(1024 * 1024);
+    // Max upload speed doesn't pace friends, so they're paced too: about
+    // 1 MB/s in all (host + two friends x two uploads), ~10 s for Bo.
+    crate::network::limiter::set_rate(512 * 1024);
+    let _paced = Paced::at(128 * 1024);
     struct Unlimit;
     impl Drop for Unlimit {
         fn drop(&mut self) {
@@ -646,3 +649,82 @@ async fn a_friend_trickling_its_answer_cannot_hold_up_a_sync() {
     assert!(started.elapsed() < Duration::from_secs(30), "{:?}", started.elapsed());
     assert_eq!(from_friends(&bo).await, 0);
 }
+
+/// Restores `seed_net::TEST_PACE` when a test ends, a failed one included.
+struct Paced;
+impl Paced {
+    fn at(bytes_per_sec: u64) -> Paced {
+        crate::network::seed_net::TEST_PACE.store(bytes_per_sec, std::sync::atomic::Ordering::Relaxed);
+        Paced
+    }
+}
+impl Drop for Paced {
+    fn drop(&mut self) {
+        crate::network::seed_net::TEST_PACE.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[tokio::test]
+async fn the_first_friend_to_sync_alone_can_pass_on_what_it_got() {
+    let _g = e2e_guard().await;
+    let set = files(5, 10_000);
+    let (_host, port) = host_with(&set).await;
+    // Nobody else seeds yet: this sync has no friends to ask.
+    let ann = friend(port, "seed-first-ann", "Ann").await;
+    seeds_known(&[&ann], 1).await;
+    sync(&ann).await;
+    assert_files(&ann, &set);
+    // Recorded anyway, so friends arriving later get them from Ann before
+    // a rescan has the hashes (the watcher's quick scans don't hash).
+    let st = ann.state.lock().await;
+    for (_, c) in &set {
+        assert!(st.seedable.contains_key(&hex_hash(c)), "every received file is servable");
+    }
+}
+
+#[tokio::test]
+async fn a_friend_who_disabled_some_files_still_passes_on_the_rest() {
+    let _g = e2e_guard().await;
+    let set = files(12, 40_000);
+    let (_host, port) = host_with(&set).await;
+    let ann = friend(port, "seed-disabled-ann", "Ann").await;
+    let bo = friend(port, "seed-disabled-bo", "Bo").await;
+    seeds_known(&[&ann, &bo], 2).await;
+    sync(&ann).await;
+    // Half disabled since (Find a broken mod renames them), no rescan: Ann
+    // still says she has them, then answers "missing".
+    for (p, _) in set.iter().step_by(2) {
+        std::fs::rename(ann.dir.join(p), ann.dir.join(format!("{p}.disabled"))).unwrap();
+    }
+    sync(&bo).await;
+    assert_files(&bo, &set);
+    let kept: u64 = set.iter().skip(1).step_by(2).map(|(_, c)| c.len() as u64).sum();
+    // Six "missing" answers used to be six strikes (three drop a friend).
+    assert_eq!(bo.state.lock().await.seed_last_failed, 0, "a file Ann no longer has is no strike");
+    let got = from_friends(&bo).await;
+    assert!(got >= kept / 2, "Ann kept serving what she still has: {got} of {kept}");
+}
+
+#[tokio::test]
+async fn a_long_upload_does_not_end_the_friends_connection() {
+    let _g = e2e_guard().await;
+    // Each file takes ~2 s from Ann, longer than the (test) idle time, and
+    // her two upload slots are busy the whole while.
+    let _paced = Paced::at(200_000);
+    let set = files(8, 400_000);
+    let (_host, port) = host_with(&set).await;
+    let ann = friend(port, "seed-idle-ann", "Ann").await;
+    let bo = friend(port, "seed-idle-bo", "Bo").await;
+    seeds_known(&[&ann, &bo], 2).await;
+    // Ann's own sync is from the host (not paced).
+    sync(&ann).await;
+    sync(&bo).await;
+    assert_files(&bo, &set);
+    // Her accept loop used to stop after the idle time mid-upload, so Bo's
+    // next requests on the open connection went unanswered and she was
+    // dropped after a couple of files.
+    assert_eq!(bo.state.lock().await.seed_last_failed, 0, "every request to Ann was answered");
+    let served = ann.state.lock().await.seed_served.len();
+    assert!(served >= 4, "Ann served {served} of {} files", set.len());
+}
+

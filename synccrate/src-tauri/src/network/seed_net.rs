@@ -29,8 +29,14 @@ const MAX_STREAMS_PER_CONNECTION: usize = 4;
 /// sends us needs more. The host protocol's 64 MB cap would let a member
 /// make us buffer gigabytes over a few streams.
 const MAX_SEED_MESSAGE: usize = 4 * 1024 * 1024;
-/// A friend's connection with no request for this long is closed.
-const IDLE: Duration = Duration::from_secs(60);
+/// A friend's connection with no request for this long is closed (short in
+/// tests, so a transfer outlasting it is quick to set up).
+const IDLE: Duration = if cfg!(test) { Duration::from_secs(1) } else { Duration::from_secs(60) };
+
+/// Tests: bytes per second each friend upload is paced to (0 = no pacing).
+/// Seeding isn't under Max upload speed, so tests slow it here.
+#[cfg(test)]
+pub static TEST_PACE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 const CONNECT_WAIT: Duration = Duration::from_secs(3);
 const REPLY_WAIT: Duration = Duration::from_secs(5);
 /// A whole answer (not just its first byte) within this: a friend could
@@ -40,6 +46,10 @@ const ASK_DEADLINE: Duration = Duration::from_secs(15);
 const HAVE_REFRESH: Duration = Duration::from_secs(5);
 const CHUNK: usize = 65536;
 const NOT_IN_ROOM: &str = "not in this room";
+/// Why a friend closed a connection at once. Both can pass (a full slot
+/// frees up, a roster catches up), so the asker treats them like busy.
+const CLOSE_NOT_IN_ROOM: u32 = 1;
+const CLOSE_BUSY: u32 = 3;
 /// A friend transfer must keep moving, or it's cut off (and the file comes
 /// from the host): a friend trickling a byte every few seconds must not hold
 /// up a sync, or an upload slot, for ever. Progress, not a deadline per
@@ -52,6 +62,13 @@ pub const RECEIVE_LIMITS: crate::network::transfer::FriendLimits = crate::networ
     min_bytes: 256 * 1024,
     window: Duration::from_secs(10),
 };
+/// A friend this many times slower than the host has been this sync is cut
+/// off and not asked again: the sync waits on the file it's sending, so a
+/// slow friend made Party mode slower than the host alone.
+const SLOWER_THAN_HOST: u64 = 4;
+/// Host downloads measured before that comparison counts (small files are
+/// mostly latency and understate the host).
+const HOST_SAMPLE: u64 = 8 * 1024 * 1024;
 /// A write the reader doesn't take for this long: it stopped reading.
 const SEND_STALL: Duration = Duration::from_secs(15);
 /// How long a new connection may take to settle on a direct LAN path (it
@@ -176,9 +193,44 @@ impl Servable {
         self.local.get(hash).cloned().or_else(|| Some((*self.shared.get(hash)?, seedable.get(hash)?.clone())))
     }
 
-    fn prefixes(&self, seedable: &HashMap<String, String>) -> HashSet<u64> {
-        self.local.keys().chain(seedable.keys().filter(|h| self.shared.contains_key(*h))).filter_map(|h| seed::prefix(h)).collect()
+    fn local_prefixes(&self) -> HashSet<u64> {
+        self.local.keys().filter_map(|h| seed::prefix(h)).collect()
     }
+
+    /// Files received this session that the host shares, among `asked`, and
+    /// not already in the scanned list: (prefix, hash, path, size), for
+    /// `still_there` to check on disk.
+    fn received(&self, seedable: &HashMap<String, String>, asked: &HashSet<u64>) -> Vec<(u64, String, String, u64)> {
+        seedable
+            .iter()
+            .filter(|(h, _)| !self.local.contains_key(*h))
+            .filter_map(|(h, path)| {
+                let size = *self.shared.get(h)?;
+                let p = seed::prefix(h)?;
+                asked.contains(&p).then(|| (p, h.clone(), path.clone(), size))
+            })
+            .collect()
+    }
+}
+
+/// Which received files are still where we got them, at the host's size.
+/// A friend that disabled, deleted or undid them since must not advertise
+/// them: every "yes" it can't serve costs the asker a strike, and three
+/// of those dropped the friend for the whole sync.
+fn still_there(base: &str, files: Vec<(u64, String, String, u64)>) -> (Vec<u64>, Vec<String>) {
+    let (mut here, mut gone) = (Vec::new(), Vec::new());
+    for (p, hash, rel, size) in files {
+        let ok = crate::utils::safe_join(base, &rel)
+            .ok()
+            .and_then(|path| std::fs::symlink_metadata(path).ok())
+            .is_some_and(|m| m.file_type().is_file() && m.len() == size);
+        if ok {
+            here.push(p);
+        } else {
+            gone.push(hash);
+        }
+    }
+    (here, gone)
 }
 
 /// Cached until either file list changes: every friend's request asks.
@@ -231,8 +283,12 @@ async fn settles_direct_lan(conn: &iroh::endpoint::Connection) -> bool {
 pub async fn serve(conn: iroh::endpoint::Connection, state: Arc<Mutex<AppState>>) {
     let remote = crate::crews::node_id_hex(&conn.remote_id());
     let in_room = roster(&*state.lock().await).is_some_and(|(nodes, _)| nodes.contains(&remote));
-    let Some(_slot) = in_room.then(|| Slot::take(&remote)).flatten() else {
-        conn.close(1u32.into(), b"not in this room");
+    if !in_room {
+        conn.close(CLOSE_NOT_IN_ROOM.into(), NOT_IN_ROOM.as_bytes());
+        return;
+    }
+    let Some(_slot) = Slot::take(&remote) else {
+        conn.close(CLOSE_BUSY.into(), b"busy");
         return;
     };
     if !settles_direct_lan(&conn).await {
@@ -242,9 +298,23 @@ pub async fn serve(conn: iroh::endpoint::Connection, state: Arc<Mutex<AppState>>
     let streams = Arc::new(tokio::sync::Semaphore::new(MAX_STREAMS_PER_CONNECTION));
     loop {
         let Ok(permit) = streams.clone().acquire_owned().await else { return };
-        let (send, recv) = match tokio::time::timeout(IDLE, conn.accept_bi()).await {
-            Ok(Ok(s)) => s,
-            _ => return,
+        // Idle means no request running, not just no new one: a long upload
+        // used to outlast `IDLE`, the loop stopped accepting, and the
+        // friend's next request on the still-open connection went unanswered.
+        let (send, recv) = loop {
+            tokio::select! {
+                r = conn.accept_bi() => match r {
+                    Ok(s) => break s,
+                    Err(_) => return,
+                },
+                _ = tokio::time::sleep(IDLE) => {
+                    // Only our own permit taken: nothing is running.
+                    if streams.available_permits() + 1 >= MAX_STREAMS_PER_CONNECTION {
+                        conn.close(0u32.into(), b"idle");
+                        return;
+                    }
+                }
+            }
         };
         let mut s = PeerStream::iroh(conn.clone(), send, recv);
         let state = state.clone();
@@ -266,25 +336,49 @@ async fn serve_request(s: &mut PeerStream, state: &Arc<Mutex<AppState>>, remote:
     };
     // Again per request: a friend who left the room since is refused.
     // Only what this request needs is worked out under the lock.
-    let (have, found, base, uploads) = {
+    let asked = match &msg {
+        Message::SeedHaveRequest { prefixes, .. } => match seed::decode_prefixes(prefixes) {
+            Some(a) => Some(a),
+            None => return protocol::send_message(s, &Message::Error { message: "bad request".into() }).await,
+        },
+        _ => None,
+    };
+    let (mut have, received, found, base, uploads) = {
         let mut st = state.lock().await;
         if !allowed(&st, remote, &token) {
             drop(st);
             return protocol::send_message(s, &Message::Error { message: NOT_IN_ROOM.into() }).await;
         }
         let servable = servable(&mut st);
-        let (have, found) = match &msg {
-            Message::SeedHaveRequest { .. } => (servable.prefixes(&st.seedable), None),
-            Message::SeedFileRequest { hash, .. } => (HashSet::new(), servable.find(hash, &st.seedable)),
-            _ => (HashSet::new(), None),
+        let (have, received, found) = match (&msg, &asked) {
+            (Message::SeedHaveRequest { .. }, Some(asked)) => {
+                let set: HashSet<u64> = asked.iter().copied().collect();
+                (servable.local_prefixes(), servable.received(&st.seedable, &set), None)
+            }
+            (Message::SeedFileRequest { hash, .. }, _) => (HashSet::new(), Vec::new(), servable.find(hash, &st.seedable)),
+            _ => (HashSet::new(), Vec::new(), None),
         };
-        (have, found, st.active_game_path().ok(), st.seed_uploads.clone())
+        (have, received, found, st.active_game_path().ok(), st.seed_uploads.clone())
     };
+    // Received files are checked on disk, outside the lock (a few thousand
+    // stats), and the ones that went are forgotten.
+    if !received.is_empty() {
+        let (here, gone) = match base.clone() {
+            Some(b) => tokio::task::spawn_blocking(move || still_there(&b, received)).await.unwrap_or_default(),
+            None => (Vec::new(), Vec::new()),
+        };
+        have.extend(here);
+        if !gone.is_empty() {
+            let mut st = state.lock().await;
+            for h in &gone {
+                st.seedable.remove(h);
+            }
+            st.seed_gen += 1;
+        }
+    }
     match msg {
-        Message::SeedHaveRequest { prefixes, .. } => {
-            let Some(asked) = seed::decode_prefixes(&prefixes) else {
-                return protocol::send_message(s, &Message::Error { message: "bad request".into() }).await;
-            };
+        Message::SeedHaveRequest { .. } => {
+            let asked = asked.unwrap_or_default();
             let bits: Vec<bool> = asked.iter().map(|p| have.contains(p)).collect();
             protocol::send_message(s, &Message::SeedHave { bits: seed::encode_bits(&bits) }).await
         }
@@ -319,7 +413,9 @@ async fn send_file(s: &mut PeerStream, base: &str, rel: &str, hash: &str, size: 
     let mut file = tokio::fs::File::open(&path).await.map_err(|e| e.to_string())?;
     // Every write bounded: a friend that stops reading would otherwise hold
     // the upload slot (and with it every other friend's uploads) for ever.
-    // The upload limit's pacing is outside these waits.
+    // Not paced by Max upload speed: that keeps the household's internet
+    // usable, and this only ever runs over a direct LAN path. Pacing it
+    // made a friend with a low limit far slower than the host.
     async fn send(s: &mut PeerStream, m: &Message) -> Result<(), String> {
         tokio::time::timeout(SEND_STALL, protocol::send_message(s, m)).await.map_err(|_| "stopped reading".to_string())?
     }
@@ -332,7 +428,13 @@ async fn send_file(s: &mut PeerStream, base: &str, rel: &str, hash: &str, size: 
             // Shrunk while sending: the receiver's size check fails it.
             break;
         }
-        crate::network::limiter::before_send(n as u64).await;
+        #[cfg(test)]
+        {
+            let rate = TEST_PACE.load(std::sync::atomic::Ordering::Relaxed);
+            if rate > 0 {
+                tokio::time::sleep(Duration::from_millis(n as u64 * 1000 / rate)).await;
+            }
+        }
         let data = base64::engine::general_purpose::STANDARD.encode(&buf[..n]);
         send(s, &Message::FileChunk { data, offset, compressed: false }).await?;
         offset += n as u64;
@@ -345,11 +447,25 @@ async fn send_file(s: &mut PeerStream, base: &str, rel: &str, hash: &str, size: 
 pub struct FetchError {
     /// Only busy: worth asking again for another file.
     pub busy: bool,
+    /// The friend no longer has this file (it said yes before it disabled
+    /// or deleted it): not this file from it again, but no strike.
+    pub gone: bool,
     pub message: String,
 }
 
 fn fail(message: impl Into<String>) -> FetchError {
-    FetchError { busy: false, message: message.into() }
+    FetchError { busy: false, gone: false, message: message.into() }
+}
+
+fn busy(message: impl Into<String>) -> FetchError {
+    FetchError { busy: true, gone: false, message: message.into() }
+}
+
+/// The friend closed the connection at once with a reason that passes
+/// (slots full, roster behind ours).
+fn refused(conn: &iroh::endpoint::Connection) -> bool {
+    matches!(conn.close_reason(), Some(iroh::endpoint::ConnectionError::ApplicationClosed(c))
+        if c.error_code == CLOSE_BUSY.into() || c.error_code == CLOSE_NOT_IN_ROOM.into())
 }
 
 /// One sync's friends: who has what, open connections, what came from them.
@@ -363,6 +479,10 @@ pub struct SeedSession {
     /// rest of this sync (dialling them again cost seconds each time).
     dead: std::sync::Mutex<HashSet<String>>,
     conns: Mutex<HashMap<String, iroh::endpoint::Connection>>,
+    /// One dial per friend at a time: a have-list and two fetches dialling
+    /// at once made a third connection the friend refuses (two per friend),
+    /// and that refusal dropped the friend for the whole sync.
+    dials: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
     planner: std::sync::Mutex<Planner>,
     last_have: std::sync::Mutex<Option<std::time::Instant>>,
     refreshing: std::sync::atomic::AtomicBool,
@@ -372,6 +492,10 @@ pub struct SeedSession {
     pub max_in_flight: std::sync::atomic::AtomicUsize,
     /// Friends that answered "busy" (tests: we should never cause it alone).
     pub busy: std::sync::atomic::AtomicUsize,
+    /// Strikes and give-ups (tests: a healthy friend never gets one).
+    pub failed: std::sync::atomic::AtomicUsize,
+    /// Host downloads this sync: bytes and time, for `limits`.
+    host: std::sync::Mutex<(u64, Duration)>,
 }
 
 impl SeedSession {
@@ -389,6 +513,7 @@ impl SeedSession {
                 friends,
                 dead: std::sync::Mutex::new(HashSet::new()),
                 conns: Mutex::new(HashMap::new()),
+                dials: std::sync::Mutex::new(HashMap::new()),
                 planner: std::sync::Mutex::new(Planner::default()),
                 last_have: std::sync::Mutex::new(None),
                 refreshing: std::sync::atomic::AtomicBool::new(false),
@@ -396,6 +521,8 @@ impl SeedSession {
                 in_flight: std::sync::atomic::AtomicUsize::new(0),
                 max_in_flight: std::sync::atomic::AtomicUsize::new(0),
                 busy: std::sync::atomic::AtomicUsize::new(0),
+                failed: std::sync::atomic::AtomicUsize::new(0),
+                host: std::sync::Mutex::new((0, Duration::ZERO)),
             })
         })
     }
@@ -404,7 +531,23 @@ impl SeedSession {
         self.planner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// A file that came from the host (for the speed a friend must keep up).
+    pub fn host_done(&self, bytes: u64, took: Duration) {
+        let mut h = self.host.lock().unwrap_or_else(|e| e.into_inner());
+        h.0 += bytes;
+        h.1 += took;
+    }
+
+    /// `RECEIVE_LIMITS`, raised to a quarter of the host's speed once it's known.
+    fn limits(&self) -> crate::network::transfer::FriendLimits {
+        let (bytes, took) = *self.host.lock().unwrap_or_else(|e| e.into_inner());
+        let mut l = RECEIVE_LIMITS;
+        l.min_bytes = l.min_bytes.max(min_window_bytes(bytes, took, l.window));
+        l
+    }
+
     fn give_up_on(&self, node: &str) {
+        self.failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.dead.lock().unwrap_or_else(|e| e.into_inner()).insert(node.to_string());
         self.planner().drop_friend(node);
     }
@@ -414,6 +557,8 @@ impl SeedSession {
     }
 
     async fn connection(&self, friend: &SeedInfo) -> Result<iroh::endpoint::Connection, FetchError> {
+        let gate = self.dials.lock().unwrap_or_else(|e| e.into_inner()).entry(friend.node.clone()).or_default().clone();
+        let _dialling = gate.lock().await;
         if let Some(c) = self.conns.lock().await.get(&friend.node) {
             if c.close_reason().is_none() {
                 return Ok(c.clone());
@@ -441,11 +586,18 @@ impl SeedSession {
     async fn ask(&self, friend: &SeedInfo, request: Message) -> Result<(PeerStream, Message), FetchError> {
         tokio::time::timeout(ASK_DEADLINE, async {
             let conn = self.connection(friend).await?;
-            let (send, recv) = tokio::time::timeout(REPLY_WAIT, conn.open_bi()).await.map_err(|_| fail("timed out")).and_then(|r| r.map_err(|e| fail(e.to_string())))?;
-            let mut s = PeerStream::iroh(conn, send, recv);
-            protocol::send_message(&mut s, &request).await.map_err(fail)?;
-            let reply = protocol::try_recv_message_capped(&mut s, REPLY_WAIT, MAX_SEED_MESSAGE).await.map_err(fail)?.ok_or_else(|| fail("no answer"))?;
-            Ok((s, reply))
+            let result = async {
+                let (send, recv) = tokio::time::timeout(REPLY_WAIT, conn.open_bi()).await.map_err(|_| fail("timed out")).and_then(|r| r.map_err(|e| fail(e.to_string())))?;
+                let mut s = PeerStream::iroh(conn.clone(), send, recv);
+                protocol::send_message(&mut s, &request).await.map_err(fail)?;
+                let reply = protocol::try_recv_message_capped(&mut s, REPLY_WAIT, MAX_SEED_MESSAGE).await.map_err(fail)?.ok_or_else(|| fail("no answer"))?;
+                Ok::<_, FetchError>((s, reply))
+            }
+            .await;
+            match result {
+                Err(e) if refused(&conn) => Err(busy(e.message)),
+                r => r,
+            }
         })
         .await
         .map_err(|_| fail("too slow"))?
@@ -513,6 +665,8 @@ impl SeedSession {
         }
         while let Some(Ok((friend, result))) = asks.join_next().await {
             let bits = match result {
+                // Refused for now (slots full, roster behind): next round.
+                Err(e) if e.busy => continue,
                 Ok((_, Message::SeedHave { bits })) => seed::decode_bits(&bits, prefixes.len()),
                 // Mid-rotation of the room's secret (someone just left): it
                 // or we have the new one first. Ask again next round.
@@ -578,8 +732,20 @@ impl SeedSession {
                 if e.busy {
                     self.busy.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
-                self.planner().failed(node, file, e.busy);
-                if !e.busy {
+                if e.message == crate::network::transfer::TOO_SLOW {
+                    // Far behind the host (or trickling): the rest comes from
+                    // the host or other friends.
+                    self.planner().failed(node, file, false);
+                    self.give_up_on(node);
+                } else if e.gone {
+                    self.planner().gone(node, file);
+                } else {
+                    if !e.busy {
+                        self.failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    self.planner().failed(node, file, e.busy);
+                }
+                if !e.busy && !e.gone {
                     // A broken or stalling stream: the connection may be
                     // stuck too, so the next ask dials again.
                     self.conns.lock().await.remove(node);
@@ -597,11 +763,21 @@ impl SeedSession {
             Message::FileHeader { size: got, hash: h, .. } if got == size && h == hash => {}
             // A rotation of the room's secret counts like busy: not this
             // friend's fault, and it's fine again on the next poll.
-            Message::Error { message } => return Err(FetchError { busy: message == "busy" || message == NOT_IN_ROOM, message }),
+            Message::Error { message } => return Err(FetchError { busy: message == "busy" || message == NOT_IN_ROOM, gone: message == "missing", message }),
             _ => return Err(fail("unexpected answer")),
         }
-        crate::network::transfer::receive_file_body_limited(&mut s, tmp_path, size, hash, label, Some(RECEIVE_LIMITS)).await.map_err(|(e, _)| fail(e))
+        crate::network::transfer::receive_file_body_limited(&mut s, tmp_path, size, hash, label, Some(self.limits())).await.map_err(|(e, _)| fail(e))
     }
+}
+
+/// The bytes per `window` a friend must send: `1/SLOWER_THAN_HOST` of the
+/// host's measured speed, or 0 until enough of the host is measured.
+fn min_window_bytes(host_bytes: u64, host_took: Duration, window: Duration) -> u64 {
+    if host_bytes < HOST_SAMPLE || host_took.is_zero() {
+        return 0;
+    }
+    let per_window = host_bytes as u128 * window.as_millis() / host_took.as_millis().max(1);
+    (per_window / SLOWER_THAN_HOST as u128).min(u64::MAX as u128) as u64
 }
 
 /// A friend's slot held for one download (`SeedSession::hold`).
@@ -631,4 +807,43 @@ pub fn spawn_accept_loop(ep: iroh::Endpoint, state: Arc<Mutex<AppState>>) {
             });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_friend_must_keep_up_with_a_quarter_of_the_host() {
+        let w = Duration::from_secs(10);
+        // Not enough of the host measured yet: no extra floor.
+        assert_eq!(min_window_bytes(HOST_SAMPLE - 1, Duration::from_secs(1), w), 0);
+        assert_eq!(min_window_bytes(HOST_SAMPLE, Duration::ZERO, w), 0);
+        // 100 MB/s host: 1 GB per 10 s window, a quarter of it required.
+        assert_eq!(min_window_bytes(100_000_000, Duration::from_secs(1), w), 250_000_000);
+        // A slow host asks little of friends.
+        assert_eq!(min_window_bytes(10_000_000, Duration::from_secs(100), w), 250_000);
+    }
+
+    #[test]
+    fn received_files_count_only_while_they_are_still_there() {
+        let dir = crate::testutil::temp_dir("seed-still-there");
+        crate::testutil::write_file(&dir, "Mods/a.package", &[1u8; 10]);
+        crate::testutil::write_file(&dir, "Mods/b.package", &[1u8; 10]);
+        // b disabled since (renamed), c deleted, a's size no longer the host's.
+        std::fs::rename(dir.join("Mods/b.package"), dir.join("Mods/b.package.disabled")).unwrap();
+        let base = dir.to_string_lossy().to_string();
+        let files = vec![
+            (1, "ha".to_string(), "Mods/a.package".to_string(), 10),
+            (2, "hb".to_string(), "Mods/b.package".to_string(), 10),
+            (3, "hc".to_string(), "Mods/c.package".to_string(), 10),
+            (4, "hd".to_string(), "Mods/a.package".to_string(), 99),
+            (5, "he".to_string(), "../outside".to_string(), 10),
+        ];
+        let (here, mut gone) = still_there(&base, files);
+        gone.sort();
+        assert_eq!(here, vec![1]);
+        assert_eq!(gone, vec!["hb", "hc", "hd", "he"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

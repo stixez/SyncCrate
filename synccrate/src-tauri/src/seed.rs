@@ -184,6 +184,12 @@ impl Planner {
         }
     }
 
+    /// The friend no longer has `file`: not from it again this sync, but no
+    /// strike (it said yes, then the player disabled or deleted the file).
+    pub fn gone(&mut self, node: &str, file: u64) {
+        self.failed.insert((node.to_string(), file));
+    }
+
     /// The friend can't be used at all (unreachable, relay only).
     pub fn drop_friend(&mut self, node: &str) {
         self.have.remove(node);
@@ -248,6 +254,22 @@ mod tests {
     use crate::state::{FileInfo, SyncAction};
 
     const NODE: &str = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6";
+
+    #[test]
+    fn a_file_a_friend_no_longer_has_is_no_strike() {
+        let mut p = Planner::default();
+        p.set_have("ann", (1..=10).collect());
+        // More "gone" answers than strikes allow: Ann stays usable for the rest.
+        for f in 1..=5 {
+            p.gone("ann", f);
+            assert_eq!(p.pick(f), None, "not that file from her again");
+        }
+        assert_eq!(p.pick(6).as_deref(), Some("ann"));
+        for f in 6..=8 {
+            p.failed("ann", f, false);
+        }
+        assert_eq!(p.pick(9), None, "real failures still drop her");
+    }
 
     #[test]
     fn only_lan_addresses_are_kept() {
